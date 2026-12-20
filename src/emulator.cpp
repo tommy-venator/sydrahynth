@@ -471,6 +471,15 @@ void Emulator::capturePatches() {
         currentBody_.clear();
     }
     const int index = current[2] | current[3] << 8;
+    if (p.currentName.empty() || index >= Patches::kBanks * Patches::kSlots) {
+        editedBytes_.store(-1, std::memory_order_relaxed);
+    } else {
+        const std::uint8_t* slot = cache + static_cast<std::size_t>(index) * kPatchBytes;
+        int diff = 0;
+        for (std::size_t i = 0; i < kPatchBytes; ++i)
+            diff += i != 2 && i != 3 && current[i] != slot[i];
+        editedBytes_.store(diff, std::memory_order_relaxed);
+    }
     p.current = p.currentName.empty() || index >= Patches::kBanks * Patches::kSlots ? -1 : index;
     const std::lock_guard lock(patchesMutex_);
     if (patches_ && patches_->current == p.current && patches_->currentName == p.currentName && patches_->names == p.names)

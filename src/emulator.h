@@ -129,6 +129,8 @@ public:
     bool readCurrentPatch(std::vector<std::uint8_t>& out) const;
     // True once a restore requested in Config has ended (or none was requested).
     bool restoreFinished() const;
+    // How many bytes of the current patch differ from its stored slot (-1: none loaded).
+    int editedBytes() const { return editedBytes_.load(std::memory_order_relaxed); }
     // How the restore went (empty if none was requested), for the status line.
     std::string restoreStatus() const;
 
@@ -203,6 +205,7 @@ private:
     std::uint64_t patchesGeneration_ = 0, nextPatchesTick_ = 0;
     std::mutex controlMidiMutex_;
     std::vector<std::uint8_t> controlMidi_;
+    std::atomic<int> editedBytes_{-1};
     mutable std::mutex currentMutex_;
     std::vector<std::uint8_t> currentBody_;
 

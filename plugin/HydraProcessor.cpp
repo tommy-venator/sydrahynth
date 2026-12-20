@@ -25,10 +25,9 @@ juce::PropertiesFile::Options settingsOptions() {
 }
 
 // System settings the plugin wants: program change reception on, so the host's program
-// changes select patches, and parameter reception (Param RX) set to CC, so that the
-// host parameters (automation, which are the instrument's MIDI CCs) reach the sound.
-// Only settings the user has not set are changed in a restored instrument.
-std::map<std::pair<int, int>, std::int16_t> initialSystemSettings() { return {{{5, 1}, 1}, {{5, 7}, 1}}; }
+// changes select patches. Only settings the user has not set are changed in a restored
+// instrument.
+std::map<std::pair<int, int>, std::int16_t> initialSystemSettings() { return {{{5, 7}, 1}}; }
 }  // namespace
 
 HydraProcessor::HydraProcessor()
@@ -357,7 +356,8 @@ juce::String HydraProcessor::statusText() const {
         return "loading patches: " + juce::String(static_cast<int>(done)) + " of " + juce::String(static_cast<int>(total));
     }
     const std::string restore = emulator.restoreStatus();
-    return juce::String(emulator.status()) + (restore.empty() ? "" : " | " + restore) + " | latency " +
+    return juce::String(emulator.status()) + (restore.empty() ? "" : " | " + restore) +
+           (emulator.editedBytes() >= 0 ? " | edit diff " + std::to_string(emulator.editedBytes()) : "") + " | latency " +
            juce::String(1000.0 * static_cast<double>(emulator.targetFill()) / hydra::Emulator::kSampleRate, 1) +
            " ms | underruns " + juce::String(static_cast<juce::int64>(emulator.underruns()));
 }
