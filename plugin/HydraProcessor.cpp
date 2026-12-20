@@ -182,6 +182,13 @@ void HydraProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBu
         return;
     hydra::Emulator& emulator = *emulator_;
 
+    // A restored state's patch is selected once the instrument has booted.
+    if (emulator.state() == hydra::Emulator::State::Running) {
+        const int patch = pendingPatch_.exchange(-1);
+        if (patch >= 0)
+            emulator.selectPatch(patch / hydra::Emulator::Patches::kSlots, patch % hydra::Emulator::Patches::kSlots);
+    }
+
     for (const auto metadata : midi) {
         const juce::MidiMessage message = metadata.getMessage();
         emulator.sendMidi(message.getRawData(), static_cast<std::size_t>(message.getRawDataSize()));
@@ -228,6 +235,18 @@ void HydraProcessor::getStateInformation(juce::MemoryBlock& destData) {
     state.setProperty("outputGainDb", outputGain_->get(), nullptr);
 
     const std::lock_guard life(lifeMutex_);
+    // The selected patch, so the host restores the last sound used.
+    {
+        hydra::Emulator::Patches patches;
+        std::uint64_t generation = 0;
+        if (emulator_ && emulator_->state() == hydra::Emulator::State::Running &&
+            emulator_->readPatches(patches, generation) && patches.current >= 0)
+            lastPatch_ = patches.current;
+        const int pending = pendingPatch_.load();
+        const int patch = pending >= 0 ? pending : lastPatch_.load();
+        if (patch >= 0)
+            state.setProperty("patch", patch, nullptr);
+    }
     std::vector<hydra::Machine::Config::FlashBlock> flash;
     if (emulator_ && emulator_->state() == hydra::Emulator::State::Running)
         flash = emulator_->captureFlash();
@@ -266,6 +285,15 @@ void HydraProcessor::setStateInformation(const void* data, int sizeInBytes) {
     if (const juce::var gain = state.getProperty("outputGainDb"); !gain.isVoid())
         *outputGain_ = static_cast<float>(gain);
     restoringState_ = false;
+
+    if (const juce::var patch = state.getProperty("patch"); !patch.isVoid()) {
+        const int index = static_cast<int>(patch);
+        constexpr int kPatchCount = hydra::Emulator::Patches::kBanks * hydra::Emulator::Patches::kSlots;
+        if (index >= 0 && index < kPatchCount) {
+            lastPatch_ = index;
+            pendingPatch_ = index;
+        }
+    }
 
     std::vector<hydra::Machine::Config::FlashBlock> flash;
     for (const auto& child : state) {

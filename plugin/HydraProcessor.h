@@ -88,6 +88,10 @@ private:
     std::array<std::atomic<bool>, ccmap::kEntries.size()> ccDirty_{};
     juce::AudioParameterFloat* outputGain_ = nullptr;
     std::atomic<bool> restoringState_{false};
+    // The patch (bank * 128 + slot) to select once the emulator is running, from a
+    // restored state; -1 for none. lastPatch_ is the last one seen, for saving.
+    std::atomic<int> pendingPatch_{-1};
+    std::atomic<int> lastPatch_{-1};
 
     // The audio thread only try-locks emulatorLock_, which is held just for swapping
     // the emulator. Other threads (restart, state, status) serialise on lifeMutex_,
