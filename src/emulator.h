@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -9,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "machine.h"
@@ -127,6 +129,13 @@ public:
     // False while none is loaded.
     static constexpr std::size_t kPatchBodyBytes = 2786;
     bool readCurrentPatch(std::vector<std::uint8_t>& out) const;
+    // Controller changes the instrument sent on its MIDI output because of the panel
+    // (needs the Param TX system setting on CC), as (controller, value) in order.
+    // Bursts of many controllers, which the firmware sends when it loads a patch, and
+    // the time of a restore or upload are left out. Does not block (nothing returned
+    // if the emulator thread is busy with the queue); `out` is replaced.
+    void takeControllerOut(std::vector<std::pair<std::uint8_t, std::uint8_t>>& out);
+    std::uint64_t controllersOut() const { return controllersOut_.load(std::memory_order_relaxed); }
     // True once a restore requested in Config has ended (or none was requested).
     bool restoreFinished() const;
     // How many bytes of the current patch differ from its stored slot (-1: none loaded).
@@ -156,6 +165,8 @@ private:
     void capturePanel();
     void capturePatches();
     void stepRestore();
+    void stepMidiOut();
+    void parseMidiOut(std::uint8_t byte);
     void startEditUpload(bool save);
 
     std::unique_ptr<FirmwarePack> firmware_;
@@ -206,6 +217,21 @@ private:
     std::mutex controlMidiMutex_;
     std::vector<std::uint8_t> controlMidi_;
     std::atomic<int> editedBytes_{-1};
+
+    // The instrument's MIDI output (UART0): controller changes, held back for 120 ms so
+    // that a patch-load burst can be recognized and dropped.
+    struct ControllerOut {
+        std::uint64_t tick;
+        std::uint8_t cc, value;
+    };
+    std::mutex midiOutMutex_;
+    std::vector<ControllerOut> midiOutRaw_;
+    std::vector<std::pair<std::uint8_t, std::uint8_t>> midiOutReady_;
+    std::uint64_t midiOutDumpUntil_ = 0;
+    std::uint8_t midiOutStatus_ = 0, midiOutData_[2] = {0, 0};
+    int midiOutCount_ = 0;
+    bool midiOutSysex_ = false;
+    std::atomic<std::uint64_t> controllersOut_{0};
     mutable std::mutex currentMutex_;
     std::vector<std::uint8_t> currentBody_;
 

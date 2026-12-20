@@ -94,6 +94,17 @@ void Emulator::start(const Config& config) {
         machine_->dspBlock().setThreads(config.dspThreads);
         machine_->profile().enabled = config.profile;
         machine_->onAudio = [this](std::int32_t left, std::int32_t right) { pushAudio(left, right); };
+        {
+            const std::lock_guard lock(midiOutMutex_);
+            midiOutRaw_.clear();
+            midiOutReady_.clear();
+            midiOutDumpUntil_ = 0;
+            midiOutStatus_ = 0;
+            midiOutCount_ = 0;
+            midiOutSysex_ = false;
+        }
+        controllersOut_ = 0;
+        machine_->uart(0).monitor = [this](std::uint8_t byte) { parseMidiOut(byte); };
     } catch (const std::exception& e) {
         machine_.reset();
         firmware_.reset();
@@ -294,6 +305,63 @@ bool Emulator::readPatches(Patches& out, std::uint64_t& generation) const {
     out = *patches_;
     generation = patchesGeneration_;
     return true;
+}
+
+// Called by the CPU thread for every byte the firmware sends on its MIDI output.
+void Emulator::parseMidiOut(std::uint8_t byte) {
+    const std::lock_guard lock(midiOutMutex_);
+    if (byte >= 0xF8)  // real-time
+        return;
+    if (byte & 0x80) {
+        midiOutSysex_ = byte == 0xF0;
+        midiOutStatus_ = (byte >= 0xF0) ? 0 : byte;
+        midiOutCount_ = 0;
+        return;
+    }
+    if (midiOutSysex_ || (midiOutStatus_ & 0xF0) != 0xB0)
+        return;
+    midiOutData_[midiOutCount_++] = byte;
+    if (midiOutCount_ == 2) {
+        midiOutCount_ = 0;
+        if (midiOutRaw_.size() < 4096)
+            midiOutRaw_.push_back({machine_->cpu().ticksExecuted(), midiOutData_[0], midiOutData_[1]});
+    }
+}
+
+void Emulator::stepMidiOut() {
+    const std::uint64_t now = machine_->cpu().ticksExecuted();
+    const std::uint64_t holdBack = Machine::kCpuHz * 12 / 100;
+    const bool quiet = restoreFinished() && !uploading_.load(std::memory_order_relaxed);
+    const std::lock_guard lock(midiOutMutex_);
+    if (midiOutRaw_.empty())
+        return;
+    // Many different controllers within 100 ms is a patch load, not a hand on a knob.
+    std::bitset<128> seen;
+    for (const auto& e : midiOutRaw_)
+        if (e.tick + Machine::kCpuHz / 10 >= now)
+            seen.set(e.cc & 127);
+    if (seen.count() >= 8) {
+        midiOutDumpUntil_ = now + Machine::kCpuHz / 2;
+        midiOutRaw_.clear();
+        return;
+    }
+    std::size_t kept = 0;
+    for (const auto& e : midiOutRaw_) {
+        if (e.tick + holdBack > now) {
+            midiOutRaw_[kept++] = e;
+        } else if (quiet && e.tick >= midiOutDumpUntil_ && midiOutReady_.size() < 1024) {
+            midiOutReady_.emplace_back(e.cc, e.value);
+            controllersOut_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    midiOutRaw_.resize(kept);
+}
+
+void Emulator::takeControllerOut(std::vector<std::pair<std::uint8_t, std::uint8_t>>& out) {
+    out.clear();
+    std::unique_lock lock(midiOutMutex_, std::try_to_lock);
+    if (lock.owns_lock())
+        out.swap(midiOutReady_);
 }
 
 bool Emulator::readCurrentPatch(std::vector<std::uint8_t>& out) const {
@@ -588,6 +656,7 @@ void Emulator::threadMain() {
         deliverMidi();
         stepUpload();
         stepRestore();
+        stepMidiOut();
         applyPanelInput();
         capturePanel();
         capturePatches();

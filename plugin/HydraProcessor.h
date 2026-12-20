@@ -16,7 +16,9 @@
 // CCs (sent when the host or the editor changes them), and the 44.1 kHz output
 // is resampled to the host rate. The plugin state holds the parameters and the
 // instrument's flash (settings, banks); the firmware file is a global setting.
-class HydraProcessor : public juce::AudioProcessor, private juce::AudioProcessorParameter::Listener {
+class HydraProcessor : public juce::AudioProcessor,
+                       private juce::AudioProcessorParameter::Listener,
+                       private juce::Timer {
 public:
     HydraProcessor();
     ~HydraProcessor() override;
@@ -73,6 +75,8 @@ public:
 private:
     void parameterValueChanged(int index, float newValue) override;
     void parameterGestureChanged(int, bool) override {}
+    // Moves the host parameters along with the instrument's panel (message thread).
+    void timerCallback() override;
 
     // Starts (or restarts) the emulator with the current firmware and `flash`.
     void restartEmulator(std::vector<hydra::Machine::Config::FlashBlock> flash);
@@ -91,6 +95,13 @@ private:
     // Parameters changed by the user or the host (not just defaults): saved with the
     // project and sent again after the sound is restored.
     std::array<std::atomic<bool>, ccmap::kEntries.size()> ccTouched_{};
+    // Controller changes from the instrument's panel: the latest value per parameter
+    // (-1 none), handed from the audio thread to the timer.
+    std::array<std::atomic<int>, ccmap::kEntries.size()> ccIncoming_{};
+    std::array<std::int8_t, 128> ccIndex_{};
+    std::array<juce::uint32, ccmap::kEntries.size()> gestureEnd_{};  // message thread; 0: no gesture
+    std::atomic<int> applyingIndex_{-1};
+    std::vector<std::pair<std::uint8_t, std::uint8_t>> controllerScratch_;
     juce::AudioParameterFloat* outputGain_ = nullptr;
     std::atomic<bool> restoringState_{false};
     // The sound of a restored state (patch = bank * 128 + slot, -1 for none, and the
