@@ -88,6 +88,9 @@ private:
 
     std::array<juce::AudioParameterInt*, ccmap::kEntries.size()> ccParameters_{};
     std::array<std::atomic<bool>, ccmap::kEntries.size()> ccDirty_{};
+    // Parameters changed by the user or the host (not just defaults): saved with the
+    // project and sent again after the sound is restored.
+    std::array<std::atomic<bool>, ccmap::kEntries.size()> ccTouched_{};
     juce::AudioParameterFloat* outputGain_ = nullptr;
     std::atomic<bool> restoringState_{false};
     // The sound of a restored state (patch = bank * 128 + slot, -1 for none, and the

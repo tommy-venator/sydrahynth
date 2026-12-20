@@ -24,10 +24,11 @@ juce::PropertiesFile::Options settingsOptions() {
     return options;
 }
 
-// System settings the plugin wants: program change reception on, so the host's program
-// changes select patches. Only settings the user has not set are changed in a restored
-// instrument.
-std::map<std::pair<int, int>, std::int16_t> initialSystemSettings() { return {{{5, 7}, 1}}; }
+// System settings the plugin wants: parameter reception (Param RX, 5.1) set to CC (menu
+// order Off, NRPN, CC), so that the host parameters, which are the instrument's MIDI CCs,
+// reach the sound, and program change reception on, so the host's program changes
+// select patches. Only settings the user has not set are changed in a restored instrument.
+std::map<std::pair<int, int>, std::int16_t> initialSystemSettings() { return {{{5, 1}, 2}, {{5, 7}, 1}}; }
 }  // namespace
 
 HydraProcessor::HydraProcessor()
@@ -188,8 +189,10 @@ void HydraProcessor::applyLatency() {
 }
 
 void HydraProcessor::parameterValueChanged(int index, float) {
-    if (!restoringState_ && index >= 0 && static_cast<std::size_t>(index) < ccDirty_.size())
+    if (!restoringState_ && index >= 0 && static_cast<std::size_t>(index) < ccDirty_.size()) {
         ccDirty_[static_cast<std::size_t>(index)] = true;
+        ccTouched_[static_cast<std::size_t>(index)] = true;
+    }
 }
 
 void HydraProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi) {
@@ -204,8 +207,11 @@ void HydraProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBu
         const juce::MidiMessage message = metadata.getMessage();
         emulator.sendMidi(message.getRawData(), static_cast<std::size_t>(message.getRawDataSize()));
     }
-    for (std::size_t i = 0; i < ccParameters_.size(); ++i)
-        if (ccDirty_[i].exchange(false)) {
+    // Parameter changes wait until the instrument runs and its sound is restored
+    // (a restored project's parameters go out after its patch has been selected).
+    if (emulator.state() == hydra::Emulator::State::Running && emulator.restoreFinished())
+        for (std::size_t i = 0; i < ccParameters_.size(); ++i)
+            if (ccDirty_[i].exchange(false)) {
             const std::uint8_t cc[3] = {0xB0, ccmap::kEntries[i].cc, static_cast<std::uint8_t>(ccParameters_[i]->get())};
             emulator.sendMidi(cc, 3);
         }
@@ -241,8 +247,13 @@ void HydraProcessor::pullAudio(juce::AudioBuffer<float>& buffer, hydra::Emulator
 void HydraProcessor::getStateInformation(juce::MemoryBlock& destData) {
     juce::ValueTree state("Sydrahynth");
     state.setProperty("version", kStateVersion, nullptr);
-    for (std::size_t i = 0; i < ccParameters_.size(); ++i)
+    juce::StringArray touched;
+    for (std::size_t i = 0; i < ccParameters_.size(); ++i) {
         state.setProperty("cc" + juce::String(ccmap::kEntries[i].cc), ccParameters_[i]->get(), nullptr);
+        if (ccTouched_[i])
+            touched.add(juce::String(ccmap::kEntries[i].cc));
+    }
+    state.setProperty("ccSet", touched.joinIntoString(","), nullptr);
     state.setProperty("outputGainDb", outputGain_->get(), nullptr);
 
     const std::lock_guard life(lifeMutex_);
@@ -269,8 +280,6 @@ void HydraProcessor::getStateInformation(juce::MemoryBlock& destData) {
         }
         if (patch >= 0)
             state.setProperty("patch", patch, nullptr);
-        if (patch >= 0 && edit.size() == hydra::Emulator::kPatchBodyBytes)
-            state.setProperty("edit", juce::MemoryBlock(edit.data(), edit.size()).toBase64Encoding(), nullptr);
     }
     std::vector<hydra::Machine::Config::FlashBlock> flash;
     if (emulator_ && emulator_->state() == hydra::Emulator::State::Running)
@@ -310,6 +319,13 @@ void HydraProcessor::setStateInformation(const void* data, int sizeInBytes) {
     if (const juce::var gain = state.getProperty("outputGainDb"); !gain.isVoid())
         *outputGain_ = static_cast<float>(gain);
     restoringState_ = false;
+    // The parameters the user had changed go to the instrument once its sound is restored.
+    const juce::StringArray touched = juce::StringArray::fromTokens(state.getProperty("ccSet").toString(), ",", "");
+    for (std::size_t i = 0; i < ccParameters_.size(); ++i) {
+        const bool wasTouched = touched.contains(juce::String(ccmap::kEntries[i].cc));
+        ccTouched_[i] = wasTouched;
+        ccDirty_[i] = wasTouched;
+    }
 
     std::vector<hydra::Machine::Config::FlashBlock> flash;
     for (const auto& child : state) {
@@ -334,10 +350,6 @@ void HydraProcessor::setStateInformation(const void* data, int sizeInBytes) {
         const int index = static_cast<int>(patch);
         if (index >= 0 && index < hydra::Emulator::Patches::kBanks * hydra::Emulator::Patches::kSlots) {
             lastPatch_ = pendingPatch_ = index;
-            juce::MemoryBlock edit;
-            if (edit.fromBase64Encoding(state.getProperty("edit").toString()) && edit.getSize() == hydra::Emulator::kPatchBodyBytes)
-                pendingEdit_.assign(static_cast<const std::uint8_t*>(edit.getData()),
-                                    static_cast<const std::uint8_t*>(edit.getData()) + edit.getSize());
         }
     }
     if (started_)
