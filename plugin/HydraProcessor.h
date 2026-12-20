@@ -70,6 +70,12 @@ public:
     void selectPatch(int bank, int slot);
     // The emulated front panel (no-ops while no emulator runs).
     void panelInput(const hydra::Emulator::PanelInput& input);
+    // The value (0..127) of the parameter for controller `cc` once the user, the host or the
+    // instrument's panel has set it, else -1 (what the panel's knobs should show).
+    int controllerValue(int cc) const {
+        const int index = ccIndex_[static_cast<std::size_t>(cc) & 127];
+        return index >= 0 && ccTouched_[static_cast<std::size_t>(index)] ? ccParameters_[static_cast<std::size_t>(index)]->get() : -1;
+    }
     bool readPanel(hydra::FrontPanel::Lights& out, std::uint64_t& generation) const;
 
 private:

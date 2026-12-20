@@ -149,8 +149,29 @@ void PanelView::followShiftKey() {
     repaint();
 }
 
+void PanelView::followControllers() {
+    struct Map {
+        int knob, cc;
+    };
+    static constexpr Map kMap[] = {{hydra::FrontPanel::kCutoff, 74}, {hydra::FrontPanel::kResonance, 71}};  // Filter 1 Cutoff, Res
+    for (const auto& m : kMap) {
+        int& last = syncedCc_[static_cast<std::size_t>(m.knob)];
+        const int value = processor_.controllerValue(m.cc);
+        if (value < 0 || value == last)
+            continue;
+        last = value;
+        const bool dragged = active_.kind == Target::Kind::Knob && kKnobs[active_.index].kind == Knob::Kind::Analog &&
+                             kKnobs[active_.index].index == m.knob;
+        if (dragged)
+            continue;
+        knobValues_[static_cast<std::size_t>(m.knob)] = static_cast<float>(value) / 127.0f;  // the picture only; the firmware keeps what it was set to
+        repaint();
+    }
+}
+
 void PanelView::timerCallback() {
     followShiftKey();
+    followControllers();
     if (!processor_.readPanel(*lights_, generation_))
         return;
     const bool first = !live_;
