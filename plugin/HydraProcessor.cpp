@@ -237,12 +237,15 @@ void HydraProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBu
     }
     // Parameter changes wait until the instrument runs and its sound is restored
     // (a restored project's parameters go out after its patch has been selected).
+    // A few per block, so that a restored project's many parameters do not arrive at once.
     if (emulator.state() == hydra::Emulator::State::Running && emulator.restoreFinished())
-        for (std::size_t i = 0; i < ccParameters_.size(); ++i)
+        for (std::size_t i = 0, budget = 8; i < ccParameters_.size() && budget > 0; ++i)
             if (ccDirty_[i].exchange(false)) {
-            const std::uint8_t cc[3] = {0xB0, ccmap::kEntries[i].cc, static_cast<std::uint8_t>(ccParameters_[i]->get())};
-            emulator.sendMidi(cc, 3);
-        }
+                --budget;
+                ++ccSent_;
+                const std::uint8_t cc[3] = {0xB0, ccmap::kEntries[i].cc, static_cast<std::uint8_t>(ccParameters_[i]->get())};
+                emulator.sendMidi(cc, 3);
+            }
 
     // The panel's controller changes go to the parameters (see timerCallback).
     emulator.takeControllerOut(controllerScratch_);
@@ -355,6 +358,8 @@ void HydraProcessor::setStateInformation(const void* data, int sizeInBytes) {
     restoringState_ = false;
     // The parameters the user had changed go to the instrument once its sound is restored.
     const juce::StringArray touched = juce::StringArray::fromTokens(state.getProperty("ccSet").toString(), ",", "");
+    ccLoaded_ = touched.size();
+    ccSent_ = 0;
     for (std::size_t i = 0; i < ccParameters_.size(); ++i) {
         const bool wasTouched = touched.contains(juce::String(ccmap::kEntries[i].cc));
         ccTouched_[i] = wasTouched;
@@ -403,7 +408,8 @@ juce::String HydraProcessor::statusText() const {
     }
     const std::string restore = emulator.restoreStatus();
     return juce::String(emulator.status()) + (restore.empty() ? "" : " | " + restore) +
-           (" | panel CC " + std::to_string(emulator.controllersOut())) + " | latency " +
+           (" | panel CC " + std::to_string(emulator.controllersOut()) + " | CC saved " +
+            std::to_string(ccLoaded_.load()) + " sent " + std::to_string(ccSent_.load())) + " | latency " +
            juce::String(1000.0 * static_cast<double>(emulator.targetFill()) / hydra::Emulator::kSampleRate, 1) +
            " ms | underruns " + juce::String(static_cast<juce::int64>(emulator.underruns()));
 }

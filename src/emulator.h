@@ -231,7 +231,8 @@ private:
     std::uint8_t midiOutStatus_ = 0, midiOutData_[2] = {0, 0};
     int midiOutCount_ = 0;
     bool midiOutSysex_ = false;
-    std::atomic<std::uint64_t> controllersOut_{0};
+    std::atomic<std::uint64_t> controllersOut_{0};  // changes of a controller's value
+    std::array<int, 128> midiOutLast_{};
     mutable std::mutex currentMutex_;
     std::vector<std::uint8_t> currentBody_;
 
@@ -241,7 +242,7 @@ private:
     int restoreTarget_ = -1, restoreAttempts_ = 0, restoreEditAttempts_ = 0;
     bool restoreSaving_ = false;
     std::vector<std::uint8_t> restoreBody_;
-    std::uint64_t restoreDeadline_ = 0;  // CPU ticks
+    std::uint64_t restoreDeadline_ = 0, restoreSelectedAt_ = 0;  // CPU ticks
     std::string restoreStatus_;  // under statusMutex_
 
     // Diagnostic (HYDRA_OLED_TRACE): per run chunk, whether the main display

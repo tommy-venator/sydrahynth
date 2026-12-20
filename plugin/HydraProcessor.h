@@ -101,6 +101,7 @@ private:
     std::array<std::int8_t, 128> ccIndex_{};
     std::array<juce::uint32, ccmap::kEntries.size()> gestureEnd_{};  // message thread; 0: no gesture
     std::atomic<int> applyingIndex_{-1};
+    std::atomic<int> ccLoaded_{0}, ccSent_{0};  // for the status line
     std::vector<std::pair<std::uint8_t, std::uint8_t>> controllerScratch_;
     juce::AudioParameterFloat* outputGain_ = nullptr;
     std::atomic<bool> restoringState_{false};

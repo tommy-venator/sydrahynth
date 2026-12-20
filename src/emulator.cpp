@@ -104,6 +104,7 @@ void Emulator::start(const Config& config) {
             midiOutSysex_ = false;
         }
         controllersOut_ = 0;
+        midiOutLast_.fill(-1);
         machine_->uart(0).monitor = [this](std::uint8_t byte) { parseMidiOut(byte); };
     } catch (const std::exception& e) {
         machine_.reset();
@@ -351,7 +352,10 @@ void Emulator::stepMidiOut() {
             midiOutRaw_[kept++] = e;
         } else if (quiet && e.tick >= midiOutDumpUntil_ && midiOutReady_.size() < 1024) {
             midiOutReady_.emplace_back(e.cc, e.value);
-            controllersOut_.fetch_add(1, std::memory_order_relaxed);
+            if (midiOutLast_[e.cc & 127] != e.value) {
+                midiOutLast_[e.cc & 127] = e.value;
+                controllersOut_.fetch_add(1, std::memory_order_relaxed);
+            }
         }
     }
     midiOutRaw_.resize(kept);
@@ -426,10 +430,13 @@ void Emulator::stepRestore() {
     case RestorePhase::Select:
         selectPatch(restoreTarget_ / Patches::kSlots, restoreTarget_ % Patches::kSlots);
         restoreDeadline_ = now + Machine::kCpuHz * 2;
+        restoreSelectedAt_ = now;
         restorePhase_.store(RestorePhase::Selecting, std::memory_order_relaxed);
         break;
     case RestorePhase::Selecting:
-        if (index == restoreTarget_) {
+        // The patch is loaded and its parameters applied some time after the program
+        // change; what is sent before that (the project's changed parameters) would be lost.
+        if (index == restoreTarget_ && now >= restoreSelectedAt_ + Machine::kCpuHz * 8 / 10) {
             if (restoreBody_.empty() || sameBody()) {
                 finish(restoreBody_.empty() ? "patch restored" : "patch and edits restored");
             } else {
