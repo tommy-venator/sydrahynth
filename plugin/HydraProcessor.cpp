@@ -82,9 +82,24 @@ void HydraProcessor::setFirmwareFile(const juce::File& file) {
     settings_.getUserSettings()->setValue("firmware", file.getFullPathName());
     settings_.saveIfNeeded();
     std::vector<hydra::Machine::Config::FlashBlock> flash;
-    if (emulator_ && emulator_->state() == hydra::Emulator::State::Running)
+    if (emulator_ && emulator_->state() == hydra::Emulator::State::Running) {
         flash = emulator_->captureFlash();
+        captureCurrentSound();  // the new instrument starts on the sound in use now
+    }
     restartEmulator(flash.empty() ? pendingFlash_ : std::move(flash));
+}
+
+void HydraProcessor::captureCurrentSound() {
+    pendingPatch_ = -1;
+    pendingEdit_.clear();
+    if (!emulator_ || !emulator_->restoreFinished())
+        return;
+    hydra::Emulator::Patches patches;
+    std::uint64_t generation = 0;
+    if (emulator_->readPatches(patches, generation) && patches.current >= 0) {
+        pendingPatch_ = patches.current;
+        emulator_->readCurrentPatch(pendingEdit_);
+    }
 }
 
 void HydraProcessor::restartEmulator(std::vector<hydra::Machine::Config::FlashBlock> flash) {
@@ -94,6 +109,8 @@ void HydraProcessor::restartEmulator(std::vector<hydra::Machine::Config::FlashBl
     config.firmwarePath = std::filesystem::u8path(firmwareFile().getFullPathName().toStdString());
     config.flash = std::move(flash);
     config.systemSettings = initialSystemSettings();
+    config.restorePatch = pendingPatch_;
+    config.restoreBody = pendingEdit_;
     config.targetFill = targetFill();
     auto next = std::make_unique<hydra::Emulator>();
     next->start(config);  // without a firmware file it fails, with a status saying so
@@ -182,13 +199,6 @@ void HydraProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBu
         return;
     hydra::Emulator& emulator = *emulator_;
 
-    // A restored state's patch is selected once the instrument has booted.
-    if (emulator.state() == hydra::Emulator::State::Running) {
-        const int patch = pendingPatch_.exchange(-1);
-        if (patch >= 0)
-            emulator.selectPatch(patch / hydra::Emulator::Patches::kSlots, patch % hydra::Emulator::Patches::kSlots);
-    }
-
     for (const auto metadata : midi) {
         const juce::MidiMessage message = metadata.getMessage();
         emulator.sendMidi(message.getRawData(), static_cast<std::size_t>(message.getRawDataSize()));
@@ -235,17 +245,31 @@ void HydraProcessor::getStateInformation(juce::MemoryBlock& destData) {
     state.setProperty("outputGainDb", outputGain_->get(), nullptr);
 
     const std::lock_guard life(lifeMutex_);
-    // The selected patch, so the host restores the last sound used.
+    // The sound in use (selected patch and its unsaved edits), so the host restores it.
     {
-        hydra::Emulator::Patches patches;
-        std::uint64_t generation = 0;
-        if (emulator_ && emulator_->state() == hydra::Emulator::State::Running &&
-            emulator_->readPatches(patches, generation) && patches.current >= 0)
-            lastPatch_ = patches.current;
-        const int pending = pendingPatch_.load();
-        const int patch = pending >= 0 ? pending : lastPatch_.load();
+        int patch = -1;
+        std::vector<std::uint8_t> edit;
+        const bool live = emulator_ && emulator_->state() == hydra::Emulator::State::Running;
+        if (live && emulator_->restoreFinished()) {
+            pendingPatch_ = -1;
+            pendingEdit_.clear();
+            hydra::Emulator::Patches patches;
+            std::uint64_t generation = 0;
+            if (emulator_->readPatches(patches, generation) && patches.current >= 0) {
+                patch = patches.current;
+                lastPatch_ = patch;
+                emulator_->readCurrentPatch(edit);
+            }
+        } else if (pendingPatch_ >= 0) {  // not restored yet: still what the project asked for
+            patch = pendingPatch_;
+            edit = pendingEdit_;
+        } else if (!live) {
+            patch = lastPatch_;
+        }
         if (patch >= 0)
             state.setProperty("patch", patch, nullptr);
+        if (patch >= 0 && edit.size() == hydra::Emulator::kPatchBodyBytes)
+            state.setProperty("edit", juce::MemoryBlock(edit.data(), edit.size()).toBase64Encoding(), nullptr);
     }
     std::vector<hydra::Machine::Config::FlashBlock> flash;
     if (emulator_ && emulator_->state() == hydra::Emulator::State::Running)
@@ -286,15 +310,6 @@ void HydraProcessor::setStateInformation(const void* data, int sizeInBytes) {
         *outputGain_ = static_cast<float>(gain);
     restoringState_ = false;
 
-    if (const juce::var patch = state.getProperty("patch"); !patch.isVoid()) {
-        const int index = static_cast<int>(patch);
-        constexpr int kPatchCount = hydra::Emulator::Patches::kBanks * hydra::Emulator::Patches::kSlots;
-        if (index >= 0 && index < kPatchCount) {
-            lastPatch_ = index;
-            pendingPatch_ = index;
-        }
-    }
-
     std::vector<hydra::Machine::Config::FlashBlock> flash;
     for (const auto& child : state) {
         if (!child.hasType("flash"))
@@ -312,6 +327,18 @@ void HydraProcessor::setStateInformation(const void* data, int sizeInBytes) {
         flash.push_back(std::move(block));
     }
     const std::lock_guard life(lifeMutex_);
+    pendingPatch_ = -1;
+    pendingEdit_.clear();
+    if (const juce::var patch = state.getProperty("patch"); !patch.isVoid()) {
+        const int index = static_cast<int>(patch);
+        if (index >= 0 && index < hydra::Emulator::Patches::kBanks * hydra::Emulator::Patches::kSlots) {
+            lastPatch_ = pendingPatch_ = index;
+            juce::MemoryBlock edit;
+            if (edit.fromBase64Encoding(state.getProperty("edit").toString()) && edit.getSize() == hydra::Emulator::kPatchBodyBytes)
+                pendingEdit_.assign(static_cast<const std::uint8_t*>(edit.getData()),
+                                    static_cast<const std::uint8_t*>(edit.getData()) + edit.getSize());
+        }
+    }
     if (started_)
         restartEmulator(std::move(flash));
     else
@@ -327,7 +354,8 @@ juce::String HydraProcessor::statusText() const {
         const auto [done, total] = emulator.uploadProgress();
         return "loading patches: " + juce::String(static_cast<int>(done)) + " of " + juce::String(static_cast<int>(total));
     }
-    return juce::String(emulator.status()) + " | latency " +
+    const std::string restore = emulator.restoreStatus();
+    return juce::String(emulator.status()) + (restore.empty() ? "" : " | " + restore) + " | latency " +
            juce::String(1000.0 * static_cast<double>(emulator.targetFill()) / hydra::Emulator::kSampleRate, 1) +
            " ms | underruns " + juce::String(static_cast<juce::int64>(emulator.underruns()));
 }

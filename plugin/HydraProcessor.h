@@ -76,6 +76,8 @@ private:
 
     // Starts (or restarts) the emulator with the current firmware and `flash`.
     void restartEmulator(std::vector<hydra::Machine::Config::FlashBlock> flash);
+    // Remembers the running instrument's sound for the next restartEmulator (under lifeMutex_).
+    void captureCurrentSound();
     void pullAudio(juce::AudioBuffer<float>& buffer, hydra::Emulator& emulator);
     // Emulator frames to keep buffered: the chosen latency, but at least a host
     // block plus some margin.
@@ -88,10 +90,13 @@ private:
     std::array<std::atomic<bool>, ccmap::kEntries.size()> ccDirty_{};
     juce::AudioParameterFloat* outputGain_ = nullptr;
     std::atomic<bool> restoringState_{false};
-    // The patch (bank * 128 + slot) to select once the emulator is running, from a
-    // restored state; -1 for none. lastPatch_ is the last one seen, for saving.
-    std::atomic<int> pendingPatch_{-1};
-    std::atomic<int> lastPatch_{-1};
+    // The sound of a restored state (patch = bank * 128 + slot, -1 for none, and the
+    // saved current patch with its unsaved edits), which the emulator restores once it
+    // runs. Kept until it has, so that saving the project meanwhile does not lose it.
+    // Under lifeMutex_.
+    int pendingPatch_ = -1;
+    std::vector<std::uint8_t> pendingEdit_;
+    int lastPatch_ = -1;
 
     // The audio thread only try-locks emulatorLock_, which is held just for swapping
     // the emulator. Other threads (restart, state, status) serialise on lifeMutex_,

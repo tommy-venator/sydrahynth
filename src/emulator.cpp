@@ -110,6 +110,11 @@ void Emulator::start(const Config& config) {
     }
     quit_ = false;
     warmUpEnabled_ = config.warmUp;
+    restoreTarget_ = config.restorePatch >= 0 && config.restorePatch < Patches::kBanks * Patches::kSlots ? config.restorePatch : -1;
+    restoreBody_ = config.restoreBody.size() == kPatchBytes ? config.restoreBody : std::vector<std::uint8_t>{};
+    restoreAttempts_ = restoreEditAttempts_ = 0;
+    restoreSaving_ = false;
+    restorePhase_ = restoreTarget_ >= 0 ? RestorePhase::Select : RestorePhase::None;
     warmUp_ = WarmUp::Waiting;
     state_ = State::Booting;
     traceBoot("machine built", 0);
@@ -291,6 +296,109 @@ bool Emulator::readPatches(Patches& out, std::uint64_t& generation) const {
     return true;
 }
 
+bool Emulator::readCurrentPatch(std::vector<std::uint8_t>& out) const {
+    const std::lock_guard lock(currentMutex_);
+    if (currentBody_.empty())
+        return false;
+    out = currentBody_;
+    return true;
+}
+
+bool Emulator::restoreFinished() const {
+    const RestorePhase phase = restorePhase_.load(std::memory_order_acquire);
+    return phase == RestorePhase::None || phase == RestorePhase::Done;
+}
+
+std::string Emulator::restoreStatus() const {
+    const std::lock_guard lock(statusMutex_);
+    return restoreStatus_;
+}
+
+void Emulator::startEditUpload(bool save) {
+    auto messages = sysex::patchUpload(restoreBody_, restoreTarget_ / Patches::kSlots, restoreTarget_ % Patches::kSlots, save);
+    const std::lock_guard lock(uploadMutex_);
+    uploadPatches_ = uploadPatchCount_ = 1;
+    uploadTotal_ = messages.size();
+    uploadDone_ = 0;
+    uploadMessages_ = std::move(messages);
+    uploadNext_ = 0;
+    uploadNextAt_ = 0;
+    uploading_.store(true, std::memory_order_release);
+}
+
+// Restores the saved sound: select the patch, wait until it is the current one, then
+// (if the project had edits) load the saved edit buffer as the current sound with a
+// SysEx upload that is not saved to the slot, and check the result. If the firmware
+// does not take an unsaved upload, the upload is repeated once with the save step, which
+// stores the edited sound in the slot of this instrument's own flash.
+void Emulator::stepRestore() {
+    const RestorePhase phase = restorePhase_.load(std::memory_order_relaxed);
+    if (phase == RestorePhase::None || phase == RestorePhase::Done)
+        return;
+    if (state_.load(std::memory_order_relaxed) != State::Running || uploading_.load(std::memory_order_relaxed))
+        return;
+    const std::uint8_t* current = machine_->memory().hostPtr(kCurrentPatch, kPatchBytes);
+    if (!current)
+        return;
+    const std::uint64_t now = machine_->cpu().ticksExecuted();
+    const auto finish = [this](const char* text) {
+        {
+            const std::lock_guard lock(statusMutex_);
+            restoreStatus_ = text;
+        }
+        restorePhase_.store(RestorePhase::Done, std::memory_order_release);
+    };
+    const bool loaded = !patchName(current).empty();
+    const int index = loaded ? current[2] | current[3] << 8 : -1;
+    const auto sameBody = [&] {  // the slot field (bytes 2-3) is rewritten by the firmware
+        return loaded && std::memcmp(current, restoreBody_.data(), 2) == 0 &&
+               std::memcmp(current + 4, restoreBody_.data() + 4, kPatchBytes - 4) == 0;
+    };
+    switch (phase) {
+    case RestorePhase::Select:
+        selectPatch(restoreTarget_ / Patches::kSlots, restoreTarget_ % Patches::kSlots);
+        restoreDeadline_ = now + Machine::kCpuHz * 2;
+        restorePhase_.store(RestorePhase::Selecting, std::memory_order_relaxed);
+        break;
+    case RestorePhase::Selecting:
+        if (index == restoreTarget_) {
+            if (restoreBody_.empty() || sameBody()) {
+                finish(restoreBody_.empty() ? "patch restored" : "patch and edits restored");
+            } else {
+                startEditUpload(false);
+                restorePhase_.store(RestorePhase::Uploading, std::memory_order_relaxed);
+            }
+        } else if (now > restoreDeadline_) {
+            if (++restoreAttempts_ < 5)
+                restorePhase_.store(RestorePhase::Select, std::memory_order_relaxed);
+            else
+                finish("restore failed: patch not selected");
+        }
+        break;
+    case RestorePhase::Uploading:  // the upload has ended; give the firmware a moment
+        restoreDeadline_ = now + Machine::kCpuHz * 3 / 10;
+        restorePhase_.store(RestorePhase::Settling, std::memory_order_relaxed);
+        break;
+    case RestorePhase::Settling:
+        if (now < restoreDeadline_)
+            break;
+        if (sameBody()) {
+            finish(restoreSaving_ ? "patch and edits restored (edits saved into the slot)" : "patch and edits restored");
+        } else if (!restoreSaving_ && ++restoreEditAttempts_ < 2) {
+            startEditUpload(false);
+            restorePhase_.store(RestorePhase::Uploading, std::memory_order_relaxed);
+        } else if (!restoreSaving_) {
+            restoreSaving_ = true;
+            startEditUpload(true);
+            restorePhase_.store(RestorePhase::Uploading, std::memory_order_relaxed);
+        } else {
+            finish("patch restored; edits could not be applied");
+        }
+        break;
+    default: break;
+    }
+}
+
 void Emulator::selectPatch(int bank, int slot) {
     bank = std::clamp(bank, 0, Patches::kBanks - 1);
     slot = std::clamp(slot, 0, Patches::kSlots - 1);
@@ -355,6 +463,13 @@ void Emulator::capturePatches() {
     for (std::size_t i = 0; i < p.names.size(); ++i)
         p.names[i] = patchName(cache + i * kPatchBytes);
     p.currentName = patchName(current);
+    if (!p.currentName.empty()) {
+        const std::lock_guard lock(currentMutex_);
+        currentBody_.assign(current, current + kPatchBytes);
+    } else {
+        const std::lock_guard lock(currentMutex_);
+        currentBody_.clear();
+    }
     const int index = current[2] | current[3] << 8;
     p.current = p.currentName.empty() || index >= Patches::kBanks * Patches::kSlots ? -1 : index;
     const std::lock_guard lock(patchesMutex_);
@@ -463,6 +578,7 @@ void Emulator::threadMain() {
         machine_->setHostIdle(false);
         deliverMidi();
         stepUpload();
+        stepRestore();
         applyPanelInput();
         capturePanel();
         capturePatches();

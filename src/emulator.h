@@ -38,6 +38,12 @@ public:
         // Play a quiet note (MIDI channel 1) while booting, before the output
         // goes live, to warm up the JIT (see advanceBoot()).
         bool warmUp = true;
+        // Restore a saved sound once the instrument runs: select this patch
+        // (bank * 128 + slot; -1 for none) and then, if `restoreBody` (the 2786-byte
+        // current patch as saved, see readCurrentPatch()) is not empty, load it as
+        // the current sound so that unsaved edits come back too.
+        int restorePatch = -1;
+        std::vector<std::uint8_t> restoreBody;
     };
 
     enum class State { Stopped, Booting, Running, Failed };
@@ -116,6 +122,15 @@ public:
     // MIDI from other threads than the audio thread (the editor), delivered
     // between run chunks.
     void queueMidi(std::vector<std::uint8_t> bytes);
+    // The current patch's 2786-byte body (the instrument's edit buffer, with
+    // unsaved edits) as of the last capture (every 100 ms of emulated time).
+    // False while none is loaded.
+    static constexpr std::size_t kPatchBodyBytes = 2786;
+    bool readCurrentPatch(std::vector<std::uint8_t>& out) const;
+    // True once a restore requested in Config has ended (or none was requested).
+    bool restoreFinished() const;
+    // How the restore went (empty if none was requested), for the status line.
+    std::string restoreStatus() const;
 
     // Diagnostic (tools): the machine itself, read racily while the thread runs.
     Machine* machine() { return machine_.get(); }
@@ -138,6 +153,8 @@ private:
     void advanceBoot();
     void capturePanel();
     void capturePatches();
+    void stepRestore();
+    void startEditUpload(bool save);
 
     std::unique_ptr<FirmwarePack> firmware_;
     std::unique_ptr<Machine> machine_;
@@ -186,6 +203,17 @@ private:
     std::uint64_t patchesGeneration_ = 0, nextPatchesTick_ = 0;
     std::mutex controlMidiMutex_;
     std::vector<std::uint8_t> controlMidi_;
+    mutable std::mutex currentMutex_;
+    std::vector<std::uint8_t> currentBody_;
+
+    // Restoring a saved sound (Config::restorePatch), stepped by the emulator thread.
+    enum class RestorePhase { None, Select, Selecting, Uploading, Settling, Done };
+    std::atomic<RestorePhase> restorePhase_{RestorePhase::None};
+    int restoreTarget_ = -1, restoreAttempts_ = 0, restoreEditAttempts_ = 0;
+    bool restoreSaving_ = false;
+    std::vector<std::uint8_t> restoreBody_;
+    std::uint64_t restoreDeadline_ = 0;  // CPU ticks
+    std::string restoreStatus_;  // under statusMutex_
 
     // Diagnostic (HYDRA_OLED_TRACE): per run chunk, whether the main display
     // was written, run-length encoded (count > 0 active chunks, < 0 idle).
