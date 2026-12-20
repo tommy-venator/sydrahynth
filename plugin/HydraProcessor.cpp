@@ -24,9 +24,11 @@ juce::PropertiesFile::Options settingsOptions() {
     return options;
 }
 
-// System settings for a fresh instrument: program change reception on, so the
-// host's program changes select patches.
-std::map<std::pair<int, int>, std::int16_t> initialSystemSettings() { return {{{5, 7}, 1}}; }
+// System settings the plugin wants: program change reception on, so the host's program
+// changes select patches, and parameter reception (Param RX) set to CC, so that the
+// host parameters (automation, which are the instrument's MIDI CCs) reach the sound.
+// Only settings the user has not set are changed in a restored instrument.
+std::map<std::pair<int, int>, std::int16_t> initialSystemSettings() { return {{{5, 1}, 1}, {{5, 7}, 1}}; }
 }  // namespace
 
 HydraProcessor::HydraProcessor()
