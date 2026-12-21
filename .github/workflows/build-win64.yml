@@ -2,11 +2,11 @@ name: Build Windows VST3
 
 # Cross-builds the Windows x64 VST3 and standalone on Linux with LLVM-MinGW,
 # following README.md ("Windows x64 build and installation").
-# Run it from the Actions tab (Run workflow), or push to perf/win64-test3.
+# Run it from the Actions tab (Run workflow), or push to master, perf/win64-test3 or UI_revamp.
 on:
   workflow_dispatch:
   push:
-    branches: [perf/win64-test3]
+    branches: [master, perf/win64-test3, UI_revamp]
 
 env:
   LLVM_MINGW_TAG: "20261006"
