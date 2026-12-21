@@ -26,6 +26,8 @@ public:
     void mouseDown(const juce::MouseEvent& e) override;
     void mouseDrag(const juce::MouseEvent& e) override;
     void mouseUp(const juce::MouseEvent& e) override;
+    void mouseMove(const juce::MouseEvent& e) override;
+    void mouseExit(const juce::MouseEvent& e) override;
     void mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) override;
 
 private:
@@ -48,7 +50,7 @@ private:
 
     void paintDisplays(juce::Graphics& g);
     void paintButtons(juce::Graphics& g);
-    void paintHeadings(juce::Graphics& g);
+    void paintStatic(juce::Graphics& g);
     void paintModuleLines(juce::Graphics& g);
     void paintKnobs(juce::Graphics& g);
     void paintEncoders(juce::Graphics& g);
@@ -60,8 +62,11 @@ private:
     bool live_ = false;
     std::array<juce::Image, hydra::PanelDisplays::kCount> displays_;
 
+    // The parts that never change, drawn once per size (the ground, sections, names, printed legends).
+    juce::Image staticLayer_;
+
     // Mouse gesture state.
-    Target active_;
+    Target active_, hover_;
     float dragStartY_ = 0, dragValue_ = 0, dragAccumulator_ = 0;
     float wheelAccumulator_ = 0;
     bool shiftLatched_ = false, shiftForGesture_ = false;

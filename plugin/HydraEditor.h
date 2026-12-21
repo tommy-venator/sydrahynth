@@ -6,6 +6,7 @@
 
 #include "PanelView.h"
 #include "PatchBrowser.h"
+#include "Theme.h"
 
 class HydraProcessor;
 
@@ -36,7 +37,7 @@ public:
     void resized() override;
 
 private:
-    static constexpr int kBarHeight = 36, kBrowserWidth = 270;
+    static constexpr int kBarHeight = 46, kBrowserWidth = 290;
 
     void timerCallback() override;
     void chooseFirmware();
@@ -44,8 +45,11 @@ private:
     void showBrowser(bool visible, bool resizeWindow);
     void updateResizeLimits();
 
+    NextGenLookAndFeel laf_;  // first: it must outlive the components that use it
     HydraProcessor& processor_;
-    juce::Label title_, firmware_, status_;
+    juce::TooltipWindow tooltip_{this, 500};
+    juce::Colour statusColour_ = theme::amber;
+    juce::Label firmware_, status_;
     juce::TextButton chooseFirmware_{"Firmware..."}, togglePatches_{"Patches"};
     juce::ComboBox latency_;
     std::unique_ptr<juce::FileChooser> chooser_;
