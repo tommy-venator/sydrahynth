@@ -6,6 +6,7 @@
 #include <tuple>
 
 #include "HydraProcessor.h"
+#include "Theme.h"
 
 namespace {
 using Input = hydra::Emulator::PanelInput;
@@ -65,16 +66,6 @@ const char* const kPadLegends[3][8] = {
     {"OCT -", "OCT +", "PAD MODE -", "PAD MODE +", "KEY", "", "", ""},
 };
 
-// Section headings, as on the hardware.
-struct Heading {
-    const char* text;
-    float x, y, w;  // centre x, top, width
-};
-const Heading kHeadings[] = {
-    {"ARPEGGIATOR", 606, 200, 560}, {"FILTER CONTROLS", 611, 490, 470}, {"MODULE SELECT", 230, 678, 300},
-    {"MAIN SYSTEMS", 1065, 30, 300}, {"MASTER CONTROL", 1590, 30, 600},
-};
-
 // Knobs: master volume (the plugin's output gain), the arpeggiator switches and
 // the analog knobs.
 struct Knob {
@@ -110,7 +101,20 @@ juce::Rectangle<float> padBounds(int row, int column) {
 juce::Rectangle<float> buttonBounds(const Button& b) { return {b.x - b.w / 2, b.y - b.h / 2, b.w, b.h}; }
 juce::Point<float> encoderCentre(int e) { return {kEncoderX[e & 3], kEncoderY[e >> 2]}; }
 
-const juce::Colour kBackground(0xff1b1d21), kPanel(0xff26292e), kLabel(0xffb8bcc4), kLed(0xffffd27a), kOrange(0xffe0702a);
+struct Card {
+    const char* title;
+    juce::Rectangle<float> bounds;
+};
+// The sections, drawn as panes of glass behind their controls.
+const Card kCards[] = {
+    {"OUTPUT", {80, 296, 190, 196}},
+    {"ARPEGGIATOR", {290, 188, 608, 282}},
+    {"FILTER CONTROLS", {360, 480, 492, 188}},
+    {"MODULE SELECT", {44, 672, 968, 306}},
+    {"MAIN SYSTEMS", {908, 28, 318, 614}},
+    {"MASTER CONTROL", {1238, 28, 676, 614}},
+    {"PADS", {1034, 672, 880, 306}},
+};
 
 // The WS2812 LEDs run dim: show the hue at full brightness, faded by the level.
 juce::Colour ledColour(std::uint32_t rgb, juce::Colour off) {
@@ -242,27 +246,201 @@ juce::Point<float> PanelView::toCanvas(juce::Point<float> p) const {
     return {p.x * kCanvasWidth / static_cast<float>(getWidth()), p.y * kCanvasHeight / static_cast<float>(getHeight())};
 }
 
-void PanelView::paint(juce::Graphics& g) {
-    g.fillAll(kBackground);
-    g.addTransform(juce::AffineTransform::scale(static_cast<float>(getWidth()) / kCanvasWidth,
-                                                static_cast<float>(getHeight()) / kCanvasHeight));
-    g.setColour(kPanel);
-    g.fillRoundedRectangle(20, 20, kCanvasWidth - 40, kCanvasHeight - 40, 16);
-    g.setColour(kLabel);
-    g.setFont(juce::FontOptions(40.0f, juce::Font::bold));
-    g.drawText("SYDRAHYNTH", juce::Rectangle<float>(70, 70, 420, 60), juce::Justification::centredLeft);
-    paintHeadings(g);
+namespace {
+// The detent of an arp switch position in the shared raster of eight (0 = bottom
+// left, clockwise), checked against the firmware's arp edit page.
+int arpSlot(int sw, int position) { return sw == hydra::FrontPanel::kArpOctave ? position + 4 : position; }
+
+// The printed position names, in the raster's order (empty: no detent).
+const char* const kArpLegends[hydra::FrontPanel::kArpSwitches][8] = {
+    {"UP", "DOWN", "UP / DN", "UP & DN", "ORDER", "RANDOM", "CHORD", "PHRASE"},
+    {"", "", "", "", "1", "2", "3", "4"},
+    {"1/4", "1/8", "1/16", "1/32", "", "", "", ""},
+    {"OFF", "52%", "54%", "58%", "62%", "66%", "70%", "75%"},
+};
+
+// One position name around an arp switch, joined to its detent by a leader line: the
+// left four bottom to top, the right four top to bottom.
+void paintArpLegend(juce::Graphics& g, const Knob& k, int slot, juce::Colour colour) {
+    const char* legend = kArpLegends[k.index][slot];
+    if (!*legend)
+        return;
+    constexpr float kRow = 12.5f;
+    const juce::Point<float> c(k.x, k.y);
+    const bool left = slot < 4;
+    const float angle = juce::MathConstants<float>::pi * (-0.75f + 1.5f * static_cast<float>(slot) / 7.0f);
+    const float y = left ? k.y + (1.5f - static_cast<float>(slot)) * kRow : k.y + (static_cast<float>(slot) - 5.5f) * kRow;
+    const float side = left ? -1.0f : 1.0f;
+    const juce::Point<float> from = c.getPointOnCircumference(k.radius + 4, angle);
+    const juce::Point<float> elbow(k.x + side * (k.radius + 12), y), end(k.x + side * (k.radius + 18), y);
+    g.setColour(colour.withAlpha(colour == theme::dim ? 0.45f : 0.9f));
+    g.drawLine(juce::Line<float>(from, elbow), 1.1f);
+    g.drawLine(juce::Line<float>(elbow, end), 1.1f);
+    g.setColour(colour);
+    g.setFont(juce::FontOptions(9.5f, juce::Font::bold));
+    const juce::Rectangle<float> box = left ? juce::Rectangle<float>(end.x - 2 - 60, y - 7, 60, 14) : juce::Rectangle<float>(end.x + 2, y - 7, 60, 14);
+    g.drawText(legend, box, left ? juce::Justification::centredRight : juce::Justification::centredLeft);
+}
+}  // namespace
+
+void PanelView::paintStatic(juce::Graphics& g) {
+    // The ground: a deep blue-black with two soft lights, violet at the top right and
+    // cyan at the bottom left.
+    g.setGradientFill(juce::ColourGradient(theme::ground1, 0, 0, theme::ground0, kCanvasWidth, kCanvasHeight, false));
+    g.fillAll();
+    theme::glow(g, {1750, -60}, 1100, theme::accent2, 0.20f);
+    theme::glow(g, {150, 1040}, 1000, theme::accent, 0.13f);
+    theme::glow(g, {980, 520}, 900, juce::Colour(0xff1b2a5c), 0.22f);
+
+    // The chassis.
+    {
+        const juce::Rectangle<float> r(14, 14, kCanvasWidth - 28, kCanvasHeight - 28);
+        g.setGradientFill(juce::ColourGradient(juce::Colours::white.withAlpha(0.05f), 0, r.getY(), juce::Colours::white.withAlpha(0.012f), 0,
+                                               r.getBottom(), false));
+        g.fillRoundedRectangle(r, 28);
+        g.setGradientFill(juce::ColourGradient(theme::accent.withAlpha(0.35f), r.getX(), r.getY(), theme::accent2.withAlpha(0.30f), r.getRight(),
+                                               r.getBottom(), false));
+        g.drawRoundedRectangle(r.reduced(0.75f), 28, 1.5f);
+    }
+
+    // The sections.
+    for (const Card& card : kCards) {
+        theme::glassPane(g, card.bounds, 18);
+        const juce::Point<float> at(card.bounds.getX() + 26, card.bounds.getY() + 20);
+        theme::glow(g, at, 14, theme::accent, 0.55f);
+        g.setColour(theme::accent);
+        g.fillEllipse(juce::Rectangle<float>(6, 6).withCentre(at));
+        g.setColour(theme::text.withAlpha(0.88f));
+        g.setFont(juce::FontOptions(15.0f, juce::Font::bold).withKerningFactor(0.16f));
+        g.drawText(card.title, juce::Rectangle<float>(at.x + 12, at.y - 11, 320, 22), juce::Justification::centredLeft);
+    }
+
+    // The name, with a few lines of signal under it.
+    g.setGradientFill(juce::ColourGradient(theme::text, 70, 60, theme::accent, 420, 120, false));
+    g.setFont(juce::FontOptions(54.0f, juce::Font::bold).withKerningFactor(0.10f));
+    g.drawText("SYDRAHYNTH", juce::Rectangle<float>(66, 52, 560, 72), juce::Justification::centredLeft);
+    g.setColour(theme::dim);
+    g.setFont(juce::FontOptions(13.0f, juce::Font::bold).withKerningFactor(0.30f));
+    g.drawText("HYDRASYNTH DESKTOP  EMULATION", juce::Rectangle<float>(70, 120, 420, 20), juce::Justification::centredLeft);
+    for (int line = 0; line < 4; ++line) {
+        juce::Path wave;
+        const float amplitude = 30.0f - 5.0f * static_cast<float>(line), phase = 0.9f * static_cast<float>(line);
+        for (int i = 0; i <= 60; ++i) {
+            const float t = static_cast<float>(i) / 60.0f;
+            const float x = 70 + 215 * t, y = 232 + amplitude * std::sin(t * 9.5f + phase) * std::sin(t * 3.14159f);
+            if (i == 0)
+                wave.startNewSubPath(x, y);
+            else
+                wave.lineTo(x, y);
+        }
+        g.setGradientFill(juce::ColourGradient(theme::accent.withAlpha(0.65f - 0.13f * static_cast<float>(line)), 70, 0,
+                                               theme::accent2.withAlpha(0.65f - 0.13f * static_cast<float>(line)), 285, 0, false));
+        g.strokePath(wave, juce::PathStrokeType(2.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    }
+
     paintModuleLines(g);
+
+    // The displays' bezels: black glass in a thin lit frame.
+    for (const juce::Rectangle<float>& r : kDisplays) {
+        theme::glow(g, r.getCentre(), r.getWidth() * 0.75f, theme::accent, 0.07f);
+        const float margin = r.getWidth() > 150 ? 7.0f : 3.5f;  // the four small ones are close together
+        g.setColour(juce::Colour(0xff010208));
+        g.fillRoundedRectangle(r.expanded(margin), 8);
+        g.setColour(theme::accent.withAlpha(0.28f));
+        g.drawRoundedRectangle(r.expanded(margin).reduced(0.5f), 8, 1.0f);
+    }
+
+    // Knobs: their names and tracks, and the printed positions of the arp switches.
+    for (const Knob& k : kKnobs) {
+        const juce::Point<float> c(k.x, k.y);
+        if (k.kind != Knob::Kind::Arp) {
+            g.setColour(juce::Colours::white.withAlpha(0.07f));
+            g.strokePath(theme::arc(c, k.radius + 8, -0.75f * juce::MathConstants<float>::pi, 0.75f * juce::MathConstants<float>::pi),
+                         juce::PathStrokeType(3.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        }
+        g.setColour(theme::label);
+        if (k.kind == Knob::Kind::Volume) {
+            g.setFont(juce::FontOptions(12.0f, juce::Font::bold).withKerningFactor(0.12f));
+            g.drawText(k.label, juce::Rectangle<float>(160, 16).withCentre(c.translated(0, -k.radius - 20)), juce::Justification::centred);
+        } else {
+            g.setFont(juce::FontOptions(13.0f, juce::Font::bold).withKerningFactor(0.10f));
+            g.drawText(k.label, juce::Rectangle<float>(160, 16).withCentre(c.translated(0, k.radius + 21)), juce::Justification::centred);
+        }
+        if (k.kind == Knob::Kind::Arp)
+            for (int slot = 0; slot < 8; ++slot)
+                paintArpLegend(g, k, slot, theme::dim);
+    }
+
+    // What the buttons do with SHIFT, and the small numbers and names around them.
+    for (const Button& b : kButtons) {
+        const juce::Rectangle<float> r = buttonBounds(b);
+        for (const Legend& legend : kShiftLegends)
+            if (legend.id == b.id) {
+                g.setColour(theme::shift);
+                g.setFont(juce::FontOptions(11.0f, juce::Font::bold).withKerningFactor(0.08f));
+                g.drawText(legend.text, juce::Rectangle<float>(r.getX() - 20, r.getBottom() + 4, r.getWidth() + 40, 14), juce::Justification::centred);
+            }
+        if (b.id >= 33 && b.id <= 40) {  // the Control buttons' numbers: under the upper row, above the lower one
+            const int number = b.id - 32;
+            const float y = number <= 4 ? r.getBottom() + 4 : r.getY() - 18;
+            g.setColour(theme::dim);
+            g.setFont(juce::FontOptions(12.0f, juce::Font::bold));
+            g.drawText(juce::String(number), juce::Rectangle<float>(r.getX(), y, r.getWidth(), 14), juce::Justification::centred);
+        }
+        if (b.id == 61) {  // DOWN: the pair is labelled PAGE
+            g.setColour(theme::dim);
+            g.setFont(juce::FontOptions(12.0f, juce::Font::bold).withKerningFactor(0.2f));
+            g.drawText("PAGE", juce::Rectangle<float>(r.getX() - 10, r.getBottom() + 5, r.getWidth() + 20, 14), juce::Justification::centred);
+        }
+    }
+
+    // The pads' SHIFT functions.
+    for (int row = 0; row < hydra::FrontPanel::kPadRows; ++row)
+        for (int column = 0; column < hydra::FrontPanel::kPadColumns; ++column) {
+            const char* legend = kPadLegends[row][column];
+            if (!*legend)
+                continue;
+            const juce::Rectangle<float> r = padBounds(row, column);
+            const juce::Rectangle<float> label(r.getX() - 10, r.getBottom() + 5, r.getWidth() + 20, 14);
+            g.setFont(juce::FontOptions(11.0f, juce::Font::bold).withKerningFactor(0.05f));
+            if (std::strcmp(legend, "KEY") == 0) {  // printed on a lit field
+                const juce::Rectangle<float> box = label.withSizeKeepingCentre(38, 15);
+                g.setColour(theme::shift);
+                g.fillRoundedRectangle(box, 4);
+                g.setColour(theme::ground0);
+                g.drawText(legend, box, juce::Justification::centred);
+            } else {
+                g.setColour(theme::shift.withAlpha(0.85f));
+                g.drawText(legend, label, juce::Justification::centred);
+            }
+        }
+}
+
+void PanelView::paint(juce::Graphics& g) {
+    // The static layer (ground, sections, names, printed legends) is drawn once per size.
+    const float scale = g.getInternalContext().getPhysicalPixelScaleFactor();
+    const int pw = std::max(1, static_cast<int>(std::lround(static_cast<float>(getWidth()) * scale)));
+    const int ph = std::max(1, static_cast<int>(std::lround(static_cast<float>(getHeight()) * scale)));
+    if (!staticLayer_.isValid() || staticLayer_.getWidth() != pw || staticLayer_.getHeight() != ph) {
+        staticLayer_ = juce::Image(juce::Image::RGB, pw, ph, false);
+        juce::Graphics layer(staticLayer_);
+        layer.addTransform(juce::AffineTransform::scale(static_cast<float>(pw) / kCanvasWidth, static_cast<float>(ph) / kCanvasHeight));
+        paintStatic(layer);
+    }
+    g.setImageResamplingQuality(juce::Graphics::highResamplingQuality);
+    g.drawImage(staticLayer_, 0, 0, getWidth(), getHeight(), 0, 0, pw, ph);
+
+    g.addTransform(juce::AffineTransform::scale(static_cast<float>(getWidth()) / kCanvasWidth, static_cast<float>(getHeight()) / kCanvasHeight));
     paintDisplays(g);
     paintButtons(g);
     paintKnobs(g);
     paintEncoders(g);
     paintPads(g);
+    paintReadout(g);
     if (!live_) {
-        g.setColour(kLabel);
-        g.setFont(juce::FontOptions(28.0f));
-        g.drawText("waiting for the emulator...", kDisplays[0].expanded(200, 0).translated(0, 100),
-                   juce::Justification::centred);
+        g.setColour(theme::label);
+        g.setFont(juce::FontOptions(26.0f, juce::Font::bold).withKerningFactor(0.12f));
+        g.drawText("WAITING FOR THE EMULATOR", kDisplays[0].expanded(260, 0).translated(0, 120), juce::Justification::centred);
     }
 }
 
@@ -271,49 +449,57 @@ void PanelView::paintDisplays(juce::Graphics& g) {
     for (int d = 0; d < hydra::PanelDisplays::kCount; ++d) {
         const juce::Rectangle<float> r = kDisplays[d];
         g.setColour(juce::Colours::black);
-        g.fillRect(r.expanded(4));
+        g.fillRoundedRectangle(r.expanded(3), 5);
         g.setOpacity(1.0f);
         g.drawImage(displays_[static_cast<std::size_t>(d)], r, juce::RectanglePlacement::stretchToFit);
+        // The glass over it.
+        g.setGradientFill(juce::ColourGradient(juce::Colours::white.withAlpha(0.10f), 0, r.getY(), juce::Colours::white.withAlpha(0.0f), 0,
+                                               r.getY() + r.getHeight() * 0.55f, false));
+        g.fillRect(r);
     }
 }
 
 void PanelView::paintButtons(juce::Graphics& g) {
-    for (const Button& b : kButtons) {
+    for (std::size_t i = 0; i < std::size(kButtons); ++i) {
+        const Button& b = kButtons[i];
         const juce::Rectangle<float> r = buttonBounds(b);
         const bool held = (active_.kind == Target::Kind::Button && &kButtons[active_.index] == &b) ||
                           (b.id == kShiftButton && (shiftLatched_ || shiftForGesture_ || shiftKeyHeld_));
-        g.setColour(held ? juce::Colour(0xff4a4f58) : juce::Colour(0xff3a3e45));
-        g.fillRoundedRectangle(r, 5);
-        if (b.led >= 0) {
-            const float level = lights_->buttons[static_cast<std::size_t>(b.led)];
-            if (level > 0.01f) {
-                g.setColour(kLed.withAlpha(0.25f + 0.75f * level));
-                g.fillRoundedRectangle(r.reduced(3).removeFromBottom(5), 2);
+        const bool hover = hover_.kind == Target::Kind::Button && static_cast<std::size_t>(hover_.index) == i;
+        const float led = b.led >= 0 ? lights_->buttons[static_cast<std::size_t>(b.led)] : 0.0f;
+        const float lift = held ? 1.5f : 0.0f;
+        const juce::Rectangle<float> body = r.translated(0, lift);
+        if (!held) {  // the shadow
+            g.setColour(juce::Colours::black.withAlpha(0.45f));
+            g.fillRoundedRectangle(r.translated(0, 2.5f), 8);
+        }
+        g.setGradientFill(juce::ColourGradient(theme::keyTop.brighter(held ? -0.05f : hover ? 0.07f : 0.0f), 0, body.getY(),
+                                               theme::keyBottom.brighter(held ? -0.05f : hover ? 0.07f : 0.0f), 0, body.getBottom(), false));
+        g.fillRoundedRectangle(body, 8);
+        if (led > 0.01f) {  // a wash of light from the LED under the label
+            g.setGradientFill(juce::ColourGradient(theme::amber.withAlpha(0.0f), 0, body.getY() + body.getHeight() * 0.35f,
+                                                   theme::amber.withAlpha(0.20f * led), 0, body.getBottom(), false));
+            g.fillRoundedRectangle(body, 8);
+        }
+        if (held) {
+            g.setColour(theme::accent.withAlpha(0.7f));
+            g.drawRoundedRectangle(body.reduced(0.5f), 8, 1.4f);
+        } else {
+            g.setColour(juce::Colours::white.withAlpha(hover ? 0.30f : 0.13f));
+            g.drawRoundedRectangle(body.reduced(0.5f), 8, 1.0f);
+        }
+        if (led > 0.01f) {  // the LED: a bright line that glows past the key
+            const juce::Rectangle<float> lamp(body.getX() + 11, body.getBottom() - 9, body.getWidth() - 22, 3.0f);
+            for (int ring = 3; ring >= 1; --ring) {
+                g.setColour(theme::amber.withAlpha(0.07f * led * static_cast<float>(4 - ring)));
+                g.fillRoundedRectangle(lamp.expanded(static_cast<float>(ring) * 2.4f, static_cast<float>(ring) * 1.6f), 3);
             }
+            g.setColour(theme::amber.withAlpha(0.45f + 0.55f * led));
+            g.fillRoundedRectangle(lamp, 1.5f);
         }
-        g.setColour(kLabel);
-        g.setFont(juce::FontOptions(b.w < 72 && std::strlen(b.label) > 7 ? 10.0f : 12.0f));
-        g.drawFittedText(b.label, r.reduced(3, 2).toNearestInt().withTrimmedBottom(5), juce::Justification::centred, 2);
-        for (const Legend& legend : kShiftLegends)
-            if (legend.id == b.id) {
-                g.setColour(kOrange);
-                g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
-                g.drawText(legend.text, juce::Rectangle<float>(r.getX() - 20, r.getBottom() + 3, r.getWidth() + 40, 14),
-                           juce::Justification::centred);
-            }
-        // The Control buttons' numbers: under the upper row, above the lower one.
-        if (b.id >= 33 && b.id <= 40) {
-            const int number = b.id - 32;
-            const float y = number <= 4 ? r.getBottom() + 3 : r.getY() - 17;
-            g.setColour(kLabel);
-            g.setFont(juce::FontOptions(12.0f));
-            g.drawText(juce::String(number), juce::Rectangle<float>(r.getX(), y, r.getWidth(), 14), juce::Justification::centred);
-        }
-        if (b.id == 61) {  // DOWN: the pair is labelled PAGE
-            g.setColour(kLabel);
-            g.setFont(juce::FontOptions(12.0f, juce::Font::bold));
-            g.drawText("PAGE", juce::Rectangle<float>(r.getX() - 10, r.getBottom() + 4, r.getWidth() + 20, 14), juce::Justification::centred);
-        }
+        g.setColour(led > 0.01f ? theme::text : theme::label);
+        g.setFont(juce::FontOptions(b.w < 72 && std::strlen(b.label) > 7 ? 10.0f : 12.0f, juce::Font::bold));
+        g.drawFittedText(b.label, body.reduced(3, 2).toNearestInt().withTrimmedBottom(5), juce::Justification::centred, 2);
     }
 }
 
@@ -334,14 +520,17 @@ void PanelView::paintModuleLines(juce::Graphics& g) {
         g.drawDashedLine(juce::Line<float>(x1, y1, x2, y2), pattern, 2, width);
     };
 
-    // Orange lines behind the envelope and LFO rows.
-    g.setColour(kOrange);
+    // The envelope and LFO rows: a lit rail behind them.
     for (const int id : {kEnv1, kLfo1}) {
         const float y = box(id).getCentreY();
-        g.drawLine(box(id).getX() - 45, y, box(id == kEnv1 ? kEnv5 : kLfo5).getRight() + 35, y, 4.0f);
+        const float x1 = box(id).getX() - 45, x2 = box(id == kEnv1 ? kEnv5 : kLfo5).getRight() + 14;
+        g.setColour(theme::shift.withAlpha(0.12f));
+        g.drawLine(x1, y, x2, y, 9.0f);
+        g.setGradientFill(juce::ColourGradient(theme::shift.withAlpha(0.15f), x1, y, theme::shift.withAlpha(0.85f), (x1 + x2) / 2, y, false));
+        g.drawLine(x1, y, x2, y, 2.5f);
     }
 
-    g.setColour(juce::Colour(0xff9a9fa8));
+    g.setColour(theme::accent.withAlpha(0.30f));
     // Oscillators to mutants, and on to the mixer bus.
     for (const auto& [a, b] : {std::pair{kOsc1, kMut1}, {kMut1, kMut2}, {kOsc2, kMut3}, {kMut3, kMut4}, {kOsc3, kRing}})
         line(box(a).getRight(), box(a).getCentreY(), box(b).getX(), box(a).getCentreY());
@@ -364,6 +553,7 @@ void PanelView::paintModuleLines(juce::Graphics& g) {
     line(box(kFilter1).getCentreX(), box(kFilter1).getBottom(), box(kFilter1).getCentreX(), box(kFilter2).getY());
 
     // The pre-wired modulators: ENV 1 / LFO 1 to the filters, ENV 2 / LFO 2 to the amp.
+    g.setColour(theme::accent2.withAlpha(0.55f));
     for (const auto& [top, middleTop, middleBottom, bottom] :
          {std::tuple{kEnv1, kFilter1, kFilter2, kLfo1}, std::tuple{kEnv2, kAmp, kAmp, kLfo2}}) {
         const float x = box(middleTop).getCentreX();
@@ -372,6 +562,7 @@ void PanelView::paintModuleLines(juce::Graphics& g) {
     }
 
     // Amp, pre-FX, delay and reverb (in series or parallel), post-FX.
+    g.setColour(theme::accent.withAlpha(0.30f));
     line(box(kAmp).getRight(), box(kAmp).getCentreY(), box(kPreFx).getX(), box(kPreFx).getCentreY());
     const float fxIn = (box(kPreFx).getRight() + box(kDelay).getX()) / 2;
     const float fxOut = (box(kDelay).getRight() + box(kPostFx).getX()) / 2;
@@ -385,58 +576,10 @@ void PanelView::paintModuleLines(juce::Graphics& g) {
     line(box(kDelay).getCentreX(), box(kDelay).getBottom(), box(kDelay).getCentreX(), box(kReverb).getY());
 }
 
-void PanelView::paintHeadings(juce::Graphics& g) {
-    g.setFont(juce::FontOptions(20.0f, juce::Font::bold));
-    for (const Heading& h : kHeadings) {
-        const juce::Rectangle<float> r(h.x - h.w / 2, h.y, h.w, 26);
-        g.setColour(juce::Colour(0xff1e2024));
-        g.fillRoundedRectangle(r, 4);
-        g.setColour(kOrange);
-        g.drawText(h.text, r, juce::Justification::centred);
-    }
-}
-
-namespace {
-// The detent of an arp switch position in the shared raster of eight (0 = bottom
-// left, clockwise), checked against the firmware's arp edit page.
-int arpSlot(int sw, int position) { return sw == hydra::FrontPanel::kArpOctave ? position + 4 : position; }
-
-// The printed position names, in the raster's order (empty: no detent).
-const char* const kArpLegends[hydra::FrontPanel::kArpSwitches][8] = {
-    {"UP", "DOWN", "UP / DN", "UP & DN", "ORDER", "RANDOM", "CHORD", "PHRASE"},
-    {"", "", "", "", "1", "2", "3", "4"},
-    {"1/4", "1/8", "1/16", "1/32", "", "", "", ""},
-    {"OFF", "52%", "54%", "58%", "62%", "66%", "70%", "75%"},
-};
-
-// The position names around an arp switch, each joined to its detent by a
-// leader line: the left four bottom to top, the right four top to bottom.
-void paintArpLegends(juce::Graphics& g, const Knob& k) {
-    const juce::Point<float> c(k.x, k.y);
-    constexpr float kRow = 12.5f;
-    g.setFont(juce::FontOptions(9.5f, juce::Font::bold));
-    for (int slot = 0; slot < 8; ++slot) {
-        const char* legend = kArpLegends[k.index][slot];
-        if (!*legend)
-            continue;
-        const bool left = slot < 4;
-        const float angle = juce::MathConstants<float>::pi * (-0.75f + 1.5f * static_cast<float>(slot) / 7.0f);
-        const float y = left ? k.y + (1.5f - static_cast<float>(slot)) * kRow : k.y + (static_cast<float>(slot) - 5.5f) * kRow;
-        const float side = left ? -1.0f : 1.0f;
-        const juce::Point<float> from = c.getPointOnCircumference(k.radius + 3, angle);
-        const juce::Point<float> elbow(k.x + side * (k.radius + 12), y), end(k.x + side * (k.radius + 18), y);
-        g.setColour(juce::Colour(0xff7d828b));
-        g.drawLine(juce::Line<float>(from, elbow), 1.2f);
-        g.drawLine(juce::Line<float>(elbow, end), 1.2f);
-        g.setColour(kLabel);
-        const juce::Rectangle<float> box = left ? juce::Rectangle<float>(end.x - 2 - 60, y - 7, 60, 14) : juce::Rectangle<float>(end.x + 2, y - 7, 60, 14);
-        g.drawText(legend, box, left ? juce::Justification::centredRight : juce::Justification::centredLeft);
-    }
-}
-}  // namespace
-
 void PanelView::paintKnobs(juce::Graphics& g) {
-    for (const Knob& k : kKnobs) {
+    constexpr float kPi = juce::MathConstants<float>::pi;
+    for (std::size_t i = 0; i < std::size(kKnobs); ++i) {
+        const Knob& k = kKnobs[i];
         float value = 0;
         juce::String text;
         switch (k.kind) {
@@ -452,96 +595,144 @@ void PanelView::paintKnobs(juce::Graphics& g) {
         case Knob::Kind::Analog: value = knobValues_[static_cast<std::size_t>(k.index)]; break;
         }
         const juce::Point<float> c(k.x, k.y);
-        g.setColour(juce::Colour(0xff111215));
-        g.fillEllipse(juce::Rectangle<float>(k.radius * 2, k.radius * 2).withCentre(c));
-        g.setColour(juce::Colour(0xff50555e));
-        g.drawEllipse(juce::Rectangle<float>(k.radius * 2, k.radius * 2).withCentre(c), 2);
-        const float angle = juce::MathConstants<float>::pi * (-0.75f + 1.5f * value);
+        const bool hot = (active_.kind == Target::Kind::Knob && static_cast<std::size_t>(active_.index) == i) ||
+                         (hover_.kind == Target::Kind::Knob && static_cast<std::size_t>(hover_.index) == i);
+        const float angle = kPi * (-0.75f + 1.5f * value);
+        if (k.kind != Knob::Kind::Arp) {
+            // The value: an arc along the track, with a glow.
+            const juce::Path path = theme::arc(c, k.radius + 8, -0.75f * kPi, angle);
+            g.setColour(theme::accent.withAlpha(hot ? 0.30f : 0.16f));
+            g.strokePath(path, juce::PathStrokeType(9.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            g.setGradientFill(juce::ColourGradient(theme::accent2, c.x - k.radius, c.y + k.radius, theme::accent, c.x + k.radius, c.y - k.radius, false));
+            g.strokePath(path, juce::PathStrokeType(3.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        } else {
+            paintArpLegend(g, k, arpSlot(k.index, arpPositions_[static_cast<std::size_t>(k.index)]), theme::accent);
+            // The detent it sits on, lit on a ring around the cap.
+            const juce::Point<float> tip = c.getPointOnCircumference(k.radius + 4.5f, angle);
+            theme::glow(g, tip, 8, theme::accent, 0.7f);
+            g.setColour(theme::accent);
+            g.fillEllipse(juce::Rectangle<float>(4.5f, 4.5f).withCentre(tip));
+        }
+        theme::cap(g, c, k.radius);
+        if (hot) {
+            g.setColour(theme::accent.withAlpha(0.45f));
+            g.drawEllipse(juce::Rectangle<float>(k.radius * 2, k.radius * 2).withCentre(c).expanded(1.5f), 1.2f);
+        }
+        // The pointer.
+        const juce::Point<float> from = c.getPointOnCircumference(k.radius * 0.30f, angle), to = c.getPointOnCircumference(k.radius * 0.84f, angle);
+        g.setColour(juce::Colours::black.withAlpha(0.5f));
+        g.drawLine(juce::Line<float>(from.translated(0, 1), to.translated(0, 1)), 3.6f);
         g.setColour(juce::Colours::white);
-        g.drawLine(juce::Line<float>(c, c.getPointOnCircumference(k.radius - 4, angle)), 3);
-        if (k.kind == Knob::Kind::Arp)
-            paintArpLegends(g, k);
-        g.setColour(kLabel);
-        g.setFont(juce::FontOptions(12.0f));
+        g.drawLine(juce::Line<float>(from, to), 3.0f);
         if (k.kind == Knob::Kind::Volume) {
-            g.drawText(k.label, juce::Rectangle<float>(140, 16).withCentre(c.translated(0, -k.radius - 14)),
-                       juce::Justification::centred);
-            g.drawText(text, juce::Rectangle<float>(140, 16).withCentre(c.translated(0, k.radius + 14)),
-                       juce::Justification::centred);
-        } else {  // as on the hardware: the name under the knob
+            g.setColour(theme::text);
             g.setFont(juce::FontOptions(13.0f, juce::Font::bold));
-            g.drawText(k.label, juce::Rectangle<float>(140, 16).withCentre(c.translated(0, k.radius + 16)),
-                       juce::Justification::centred);
+            g.drawText(text, juce::Rectangle<float>(140, 16).withCentre(c.translated(0, k.radius + 26)), juce::Justification::centred);
         }
     }
 }
 
 void PanelView::paintEncoders(juce::Graphics& g) {
-    const auto encoder = [&g](juce::Point<float> c, float radius) {
-        g.setColour(juce::Colour(0xff111215));
-        g.fillEllipse(juce::Rectangle<float>(radius * 2, radius * 2).withCentre(c));
-        g.setColour(juce::Colour(0xff5a5f68));
-        g.drawEllipse(juce::Rectangle<float>(radius * 2, radius * 2).withCentre(c), 2);
-    };
     for (int e = 0; e < hydra::FrontPanel::kEncoders; ++e) {
         const juce::Point<float> c = encoderCentre(e);
-        encoder(c, kEncoderRadius);
+        const bool hot = (active_.kind == Target::Kind::Encoder && active_.index == e) || (hover_.kind == Target::Kind::Encoder && hover_.index == e);
         // The ring: 15 LEDs over 270 degrees, from bottom left to bottom right.
         for (int l = 0; l < hydra::FrontPanel::kRingLeds; ++l) {
             const float angle = juce::MathConstants<float>::pi * (-0.75f + 1.5f * static_cast<float>(l) / 14.0f);
             const bool lit = lights_->rings[static_cast<std::size_t>(e)][static_cast<std::size_t>(l)];
-            g.setColour(lit ? juce::Colour(0xff6fd3ff) : juce::Colour(0xff32363c));
-            g.fillEllipse(juce::Rectangle<float>(6, 6).withCentre(c.getPointOnCircumference(kEncoderRadius + 10, angle)));
+            const juce::Point<float> at = c.getPointOnCircumference(kEncoderRadius + 11, angle);
+            if (lit) {
+                theme::glow(g, at, 9, theme::accent, 0.55f);
+                g.setColour(theme::accent.brighter(0.3f));
+            } else {
+                g.setColour(juce::Colours::white.withAlpha(0.09f));
+            }
+            g.fillEllipse(juce::Rectangle<float>(5.5f, 5.5f).withCentre(at));
         }
-        g.setColour(kLabel);
-        g.setFont(juce::FontOptions(12.0f));
-
+        theme::cap(g, c, kEncoderRadius);
+        g.setColour(hot ? theme::accent : juce::Colours::white.withAlpha(0.45f));
+        g.fillEllipse(juce::Rectangle<float>(4.0f, 4.0f).withCentre(c.translated(0, -kEncoderRadius + 6)));
     }
-    // The patch knob's light ring, in the patch's colour.
+    // The patch knob and the light around it, in the patch's colour.
     {
-        const juce::Rectangle<float> ring = juce::Rectangle<float>(2 * (kDataRadius + 9), 2 * (kDataRadius + 9)).withCentre({kDataX, kDataY});
-        const juce::Colour colour = ledColour(lights_->patchRing, juce::Colour(0xff32363c));
+        const bool hot = (active_.kind == Target::Kind::DataEncoder) || (hover_.kind == Target::Kind::DataEncoder);
+        const juce::Point<float> c(kDataX, kDataY);
+        const juce::Rectangle<float> ring = juce::Rectangle<float>(2 * (kDataRadius + 9), 2 * (kDataRadius + 9)).withCentre(c);
+        const juce::Colour colour = ledColour(lights_->patchRing, juce::Colours::white.withAlpha(0.08f));
         if (lights_->patchRing != 0) {  // a soft glow outside the ring
-            g.setColour(colour.withAlpha(0.25f));
-            g.drawEllipse(ring.expanded(5), 6.0f);
+            theme::glow(g, c, kDataRadius + 70, colour, 0.28f);
+            g.setColour(colour.withAlpha(0.18f));
+            g.drawEllipse(ring.expanded(7), 12.0f);
         }
         g.setColour(colour);
-        g.drawEllipse(ring, 9.0f);
+        g.drawEllipse(ring, 8.0f);
+        theme::cap(g, c, kDataRadius);
+        for (const float f : {0.86f, 0.70f, 0.54f, 0.38f}) {  // turned metal
+            g.setColour(juce::Colours::white.withAlpha(0.035f));
+            g.drawEllipse(juce::Rectangle<float>(kDataRadius * 2 * f, kDataRadius * 2 * f).withCentre(c), 1.0f);
+        }
+        if (hot) {
+            g.setColour(theme::accent.withAlpha(0.5f));
+            g.drawEllipse(juce::Rectangle<float>(kDataRadius * 2, kDataRadius * 2).withCentre(c).expanded(1.5f), 1.3f);
+        }
+        g.setColour(theme::label);
+        g.setFont(juce::FontOptions(13.0f, juce::Font::bold).withKerningFactor(0.3f));
+        g.drawText("PATCH", juce::Rectangle<float>(100, 18).withCentre(c), juce::Justification::centred);
     }
-    encoder({kDataX, kDataY}, kDataRadius);
-    g.setColour(kLabel);
-    g.setFont(juce::FontOptions(12.0f));
-    g.drawText("PATCH", juce::Rectangle<float>(80, 16).withCentre({kDataX, kDataY}), juce::Justification::centred);
 }
-
 
 void PanelView::paintPads(juce::Graphics& g) {
     for (int row = 0; row < hydra::FrontPanel::kPadRows; ++row)
         for (int column = 0; column < hydra::FrontPanel::kPadColumns; ++column) {
+            const int index = row * hydra::FrontPanel::kPadColumns + column;
             const juce::Rectangle<float> r = padBounds(row, column);
-            const std::uint32_t rgb = lights_->pads[static_cast<std::size_t>(row * hydra::FrontPanel::kPadColumns + column)];
-            g.setColour(ledColour(rgb, juce::Colour(0xff2e3238)));
-            g.fillRoundedRectangle(r, 6);
-            const bool held = active_.kind == Target::Kind::Pad &&
-                              active_.index == row * hydra::FrontPanel::kPadColumns + column;
-            g.setColour(held ? juce::Colours::white : juce::Colour(0xff4a4f58));
-            g.drawRoundedRectangle(r, 6, held ? 3.0f : 1.5f);
-            const char* legend = kPadLegends[row][column];
-            if (*legend) {
-                const juce::Rectangle<float> label(r.getX() - 10, r.getBottom() + 3, r.getWidth() + 20, 14);
-                g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
-                if (std::strcmp(legend, "KEY") == 0) {  // printed on an orange field
-                    const juce::Rectangle<float> box = label.withSizeKeepingCentre(36, 14);
-                    g.setColour(kOrange);
-                    g.fillRoundedRectangle(box, 2);
-                    g.setColour(juce::Colour(0xff1b1d21));
-                    g.drawText(legend, box, juce::Justification::centred);
-                } else {
-                    g.setColour(kOrange);
-                    g.drawText(legend, label, juce::Justification::centred);
-                }
+            const std::uint32_t rgb = lights_->pads[static_cast<std::size_t>(index)];
+            const bool held = active_.kind == Target::Kind::Pad && active_.index == index;
+            const bool hover = hover_.kind == Target::Kind::Pad && hover_.index == index;
+            const juce::Colour colour = ledColour(rgb, juce::Colour(0xff161b29));
+            if (rgb != 0) {  // light spilling out of a lit pad
+                theme::glow(g, r.getCentre(), r.getWidth() * 0.95f, colour, 0.30f);
+            } else {
+                g.setColour(juce::Colours::black.withAlpha(0.35f));
+                g.fillRoundedRectangle(r.translated(0, 2.5f), 11);
             }
+            if (rgb != 0)
+                g.setGradientFill(juce::ColourGradient(colour.brighter(0.25f), 0, r.getY(), colour.darker(0.35f), 0, r.getBottom(), false));
+            else
+                g.setGradientFill(juce::ColourGradient(juce::Colour(0xff222a3d).brighter(hover ? 0.12f : 0.0f), 0, r.getY(),
+                                                       juce::Colour(0xff121725).brighter(hover ? 0.12f : 0.0f), 0, r.getBottom(), false));
+            g.fillRoundedRectangle(r, 11);
+            g.setGradientFill(juce::ColourGradient(juce::Colours::white.withAlpha(rgb != 0 ? 0.28f : 0.07f), 0, r.getY(),
+                                                   juce::Colours::white.withAlpha(0.0f), 0, r.getY() + r.getHeight() * 0.5f, false));
+            g.fillRoundedRectangle(r.reduced(2).withHeight(r.getHeight() * 0.5f), 9);
+            g.setColour(held ? juce::Colours::white.withAlpha(0.9f) : juce::Colours::white.withAlpha(rgb != 0 ? 0.30f : (hover ? 0.28f : 0.11f)));
+            g.drawRoundedRectangle(r.reduced(0.5f), 11, held ? 2.5f : 1.0f);
         }
+}
+
+// While the mouse is on (or turns) a knob: its value, in a small pill above it.
+void PanelView::paintReadout(juce::Graphics& g) {
+    const Target& t = active_.kind == Target::Kind::Knob ? active_ : hover_;
+    if (t.kind != Target::Kind::Knob)
+        return;
+    const Knob& k = kKnobs[t.index];
+    if (k.kind == Knob::Kind::Arp)
+        return;
+    const juce::String value = k.kind == Knob::Kind::Volume ? juce::String(processor_.outputGain().get(), 1) + " dB"
+                                                            : juce::String(juce::roundToInt(knobValues_[static_cast<std::size_t>(k.index)] * 127.0f));
+    const juce::String name = k.kind == Knob::Kind::Volume ? "VOLUME" : juce::String(k.label).upToFirstOccurrenceOf(" /", false, false);
+    const juce::Rectangle<float> pill = juce::Rectangle<float>(26 + 8.0f * static_cast<float>(name.length() + value.length()), 24)
+                                            .withCentre({k.x, k.y - k.radius - (k.kind == Knob::Kind::Volume ? 56.0f : 34.0f)});
+    g.setColour(juce::Colour(0xf2080b18));
+    g.fillRoundedRectangle(pill, 12);
+    g.setColour(theme::accent.withAlpha(0.6f));
+    g.drawRoundedRectangle(pill.reduced(0.5f), 12, 1.0f);
+    g.setColour(theme::label);
+    g.setFont(juce::FontOptions(11.0f, juce::Font::bold).withKerningFactor(0.1f));
+    g.drawText(name, pill.withTrimmedRight(pill.getWidth() / 2 + 4 * static_cast<float>(value.length()) - 6), juce::Justification::centredRight);
+    g.setColour(juce::Colours::white);
+    g.setFont(juce::FontOptions(13.0f, juce::Font::bold));
+    g.drawText(value, pill.withTrimmedLeft(pill.getWidth() / 2 - 4 * static_cast<float>(name.length()) + 8), juce::Justification::centredLeft);
 }
 
 PanelView::Target PanelView::targetAt(juce::Point<float> p) const {
@@ -606,6 +797,24 @@ void PanelView::turn(const Target& target, int detents) {
     }
     default: break;
     }
+}
+
+void PanelView::mouseMove(const juce::MouseEvent& e) {
+    const Target t = targetAt(toCanvas(e.position));
+    if (t.kind == hover_.kind && t.index == hover_.index)
+        return;
+    hover_ = t;
+    setMouseCursor(t.kind == Target::Kind::None                                           ? juce::MouseCursor::NormalCursor
+                   : (t.kind == Target::Kind::Knob || t.kind == Target::Kind::Encoder || t.kind == Target::Kind::DataEncoder) ? juce::MouseCursor::UpDownResizeCursor
+                                                                                           : juce::MouseCursor::PointingHandCursor);
+    repaint();
+}
+
+void PanelView::mouseExit(const juce::MouseEvent&) {
+    if (hover_.kind == Target::Kind::None)
+        return;
+    hover_ = {};
+    repaint();
 }
 
 void PanelView::mouseDown(const juce::MouseEvent& e) {

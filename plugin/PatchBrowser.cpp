@@ -1,9 +1,10 @@
 #include "PatchBrowser.h"
 
 #include "HydraProcessor.h"
+#include "Theme.h"
 
 namespace {
-const juce::Colour kBackground(0xff15171a), kRow(0xff1e2126), kRowSelected(0xff3a4a6a), kText(0xffd8dce3), kDim(0xff6a6f78);
+const juce::Colour kText = theme::text, kDim = theme::dim;
 }  // namespace
 
 PatchBrowser::PatchBrowser(HydraProcessor& processor) : processor_(processor) {
@@ -16,18 +17,15 @@ PatchBrowser::PatchBrowser(HydraProcessor& processor) : processor_(processor) {
         button.setButtonText(juce::String::charToString(static_cast<juce::juce_wchar>('A' + b)));
         button.setClickingTogglesState(true);
         button.setRadioGroupId(1);
-        button.setConnectedEdges((b > 0 ? juce::Button::ConnectedOnLeft : 0) |
-                                 (b < Patches::kBanks - 1 ? juce::Button::ConnectedOnRight : 0));
-        button.setColour(juce::TextButton::buttonOnColourId, kRowSelected);
         button.onClick = [this, b] { showBank(b); };
         addAndMakeVisible(button);
     }
     bankButtons_[0].setToggleState(true, juce::dontSendNotification);
     list_.setModel(this);
-    list_.setRowHeight(22);
-    list_.setColour(juce::ListBox::backgroundColourId, kBackground);
-    list_.setColour(juce::ListBox::outlineColourId, juce::Colour(0xff2a2e35));
-    list_.setOutlineThickness(1);
+    list_.setColour(juce::ListBox::backgroundColourId, juce::Colours::transparentBlack);
+    list_.setColour(juce::ListBox::outlineColourId, juce::Colours::transparentBlack);
+    list_.setOutlineThickness(0);
+    list_.setRowHeight(26);
     addAndMakeVisible(list_);
     loadBank_.setTooltip("Send the patches of a .hydra bank (or a .patch) to the shown bank of the instrument");
     loadBank_.onClick = [this] { chooseBank(); };
@@ -38,20 +36,27 @@ PatchBrowser::PatchBrowser(HydraProcessor& processor) : processor_(processor) {
 
 PatchBrowser::~PatchBrowser() = default;
 
-void PatchBrowser::paint(juce::Graphics& g) { g.fillAll(kRow); }
+void PatchBrowser::paint(juce::Graphics& g) {
+    g.setGradientFill(juce::ColourGradient(theme::ground1.brighter(0.08f), 0, 0, theme::ground0, 0, static_cast<float>(getHeight()), false));
+    g.fillAll();
+    g.setColour(juce::Colours::white.withAlpha(0.09f));
+    g.fillRect(getWidth() - 1, 0, 1, getHeight());
+    // The list sits in a pane of its own.
+    theme::glassPane(g, list_.getBounds().toFloat().expanded(3), 12, 0.7f);
+}
 
 void PatchBrowser::resized() {
-    auto area = getLocalBounds().reduced(8, 6);
-    current_.setBounds(area.removeFromTop(24));
-    area.removeFromTop(4);
-    auto banks = area.removeFromTop(26);
+    auto area = getLocalBounds().reduced(12, 10);
+    current_.setBounds(area.removeFromTop(26));
+    area.removeFromTop(8);
+    auto banks = area.removeFromTop(28);
     const int width = banks.getWidth() / Patches::kBanks;
     for (auto& button : bankButtons_)
-        button.setBounds(banks.removeFromLeft(width));
-    area.removeFromTop(6);
-    loadBank_.setBounds(area.removeFromBottom(26));
-    area.removeFromBottom(6);
-    list_.setBounds(area);
+        button.setBounds(banks.removeFromLeft(width).reduced(2, 0));
+    area.removeFromTop(12);
+    loadBank_.setBounds(area.removeFromBottom(30));
+    area.removeFromBottom(12);
+    list_.setBounds(area.reduced(3));
 }
 
 juce::String PatchBrowser::slotName(int bank, int slot) {
@@ -60,11 +65,22 @@ juce::String PatchBrowser::slotName(int bank, int slot) {
 
 void PatchBrowser::paintListBoxItem(int row, juce::Graphics& g, int width, int height, bool selected) {
     const std::string& name = patches_.names[static_cast<std::size_t>(bank_ * Patches::kSlots + row)];
-    g.fillAll(selected ? kRowSelected : (row % 2 ? kRow : kBackground));
-    g.setFont(juce::FontOptions(14.0f));
-    g.setColour(name.empty() ? kDim : kText);
-    g.drawText(slotName(bank_, row), 8, 0, 44, height, juce::Justification::centredLeft);
-    g.drawText(name.empty() ? juce::String("(empty)") : juce::String(name), 54, 0, width - 60, height,
+    if (selected) {
+        const juce::Rectangle<float> r(3.0f, 1.0f, static_cast<float>(width) - 6.0f, static_cast<float>(height) - 2.0f);
+        g.setGradientFill(juce::ColourGradient(theme::accent.withAlpha(0.26f), r.getX(), 0, theme::accent2.withAlpha(0.14f), r.getRight(), 0, false));
+        g.fillRoundedRectangle(r, 7);
+        g.setColour(theme::accent);
+        g.fillRoundedRectangle(r.getX(), r.getY() + 5, 3.0f, r.getHeight() - 10, 1.5f);
+    } else if (row % 2) {
+        g.setColour(juce::Colours::white.withAlpha(0.025f));
+        g.fillRoundedRectangle(3.0f, 1.0f, static_cast<float>(width) - 6.0f, static_cast<float>(height) - 2.0f, 7);
+    }
+    g.setFont(juce::FontOptions(12.0f, juce::Font::bold).withKerningFactor(0.05f));
+    g.setColour(selected ? theme::accent : kDim);
+    g.drawText(slotName(bank_, row), 12, 0, 46, height, juce::Justification::centredLeft);
+    g.setFont(juce::FontOptions(14.0f, selected ? juce::Font::bold : juce::Font::plain));
+    g.setColour(name.empty() ? kDim.withAlpha(0.6f) : selected ? juce::Colours::white : kText);
+    g.drawText(name.empty() ? juce::String("(empty)") : juce::String(name), 60, 0, width - 68, height,
                juce::Justification::centredLeft, true);
 }
 
