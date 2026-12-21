@@ -7,6 +7,8 @@
 // The look of the plugin: a dark glass surface over a deep blue-black ground,
 // cool "ion" cyan and violet for what is live, amber for what is lit on the
 // instrument (LEDs, SHIFT functions).
+// The colours are initialised when the plugin loads, in no defined order relative to other
+// files: use them when drawing, never to initialise a file-level constant elsewhere.
 namespace theme {
 inline const juce::Colour ground0(0xff04060c), ground1(0xff0b1020);
 inline const juce::Colour accent(0xff4fd8ff), accent2(0xff9d7bff), amber(0xffffc15e), shift(0xffff9248);

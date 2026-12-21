@@ -4,13 +4,12 @@
 #include "Theme.h"
 
 namespace {
-const juce::Colour kText = theme::text, kDim = theme::dim;
 }  // namespace
 
 PatchBrowser::PatchBrowser(HydraProcessor& processor) : processor_(processor) {
     current_.setText("Patches", juce::dontSendNotification);
     current_.setFont(juce::FontOptions(15.0f, juce::Font::bold));
-    current_.setColour(juce::Label::textColourId, kText);
+    current_.setColour(juce::Label::textColourId, theme::text);
     addAndMakeVisible(current_);
     for (int b = 0; b < Patches::kBanks; ++b) {
         juce::TextButton& button = bankButtons_[static_cast<std::size_t>(b)];
@@ -76,10 +75,10 @@ void PatchBrowser::paintListBoxItem(int row, juce::Graphics& g, int width, int h
         g.fillRoundedRectangle(3.0f, 1.0f, static_cast<float>(width) - 6.0f, static_cast<float>(height) - 2.0f, 7);
     }
     g.setFont(juce::FontOptions(12.0f, juce::Font::bold).withKerningFactor(0.05f));
-    g.setColour(selected ? theme::accent : kDim);
+    g.setColour(selected ? theme::accent : theme::dim);
     g.drawText(slotName(bank_, row), 12, 0, 46, height, juce::Justification::centredLeft);
     g.setFont(juce::FontOptions(14.0f, selected ? juce::Font::bold : juce::Font::plain));
-    g.setColour(name.empty() ? kDim.withAlpha(0.6f) : selected ? juce::Colours::white : kText);
+    g.setColour(name.empty() ? theme::dim.withAlpha(0.6f) : selected ? juce::Colours::white : theme::text);
     g.drawText(name.empty() ? juce::String("(empty)") : juce::String(name), 60, 0, width - 68, height,
                juce::Justification::centredLeft, true);
 }

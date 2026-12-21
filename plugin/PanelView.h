@@ -51,7 +51,6 @@ private:
     void paintDisplays(juce::Graphics& g);
     void paintButtons(juce::Graphics& g);
     void paintStatic(juce::Graphics& g);
-    void paintReadout(juce::Graphics& g);
     void paintModuleLines(juce::Graphics& g);
     void paintKnobs(juce::Graphics& g);
     void paintEncoders(juce::Graphics& g);
