@@ -200,17 +200,26 @@ Machine::Machine(const FirmwarePack& firmware, const Config& config) {
     constexpr int kSettingsPages = 11, kSettingsEntries = 8;
     constexpr std::size_t kSettingsTable = 0x7E00000, kSettingsTableBytes = kSettingsPages * kSettingsEntries * 2;
     const auto table = nor.bytes.begin() + kSettingsTable;
-    if (std::all_of(table, table + kSettingsTableBytes, [](std::uint8_t b) { return b == 0xFF; })) {
-        for (std::size_t i = 0; i < kSettingsTableBytes; i += 2)
-            table[static_cast<std::ptrdiff_t>(i) + 1] = 0x00;
+    const auto applySettings = [&](bool onlyUnset) {
         for (const auto& [where, value] : config.systemSettings) {
             const auto [page, entry] = where;
             if (page < 0 || page >= kSettingsPages || entry < 0 || entry >= kSettingsEntries)
                 throw std::invalid_argument(std::format("no system setting {}.{}", page, entry));
             const auto at = table + 2 * (page * kSettingsEntries + entry);
+            if (onlyUnset && !(at[0] == 0xFF && at[1] == 0x00))  // 0x00FF: unset, the user chose nothing
+                continue;
             at[0] = static_cast<std::uint8_t>(value);
             at[1] = static_cast<std::uint8_t>(static_cast<std::uint16_t>(value) >> 8);
         }
+    };
+    if (std::all_of(table, table + kSettingsTableBytes, [](std::uint8_t b) { return b == 0xFF; })) {
+        for (std::size_t i = 0; i < kSettingsTableBytes; i += 2)
+            table[static_cast<std::ptrdiff_t>(i) + 1] = 0x00;
+        applySettings(false);
+    } else {
+        // Restored settings (e.g. a project saved before a setting was wanted on): only
+        // the entries still unset take the requested values; the user's own stay.
+        applySettings(true);
     }
     auto norFlash = std::make_unique<NorFlash>(nor);
     nor_ = norFlash.get();
@@ -503,7 +512,7 @@ void Machine::dspThreadLoop() {
         if (target <= reached) {
             // Spin briefly (requests come every few microseconds while running),
             // then sleep until the next request, e.g. while the emulator pauses.
-            if (++spins > 4096)
+            if (++spins > 4096 || hostIdle_.load(std::memory_order_relaxed))
                 dspRequested_.wait(target, std::memory_order_acquire);
             continue;
         }

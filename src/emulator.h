@@ -2,12 +2,15 @@
 
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "machine.h"
@@ -26,7 +29,7 @@ public:
     static constexpr double kSampleRate = 44100.0;
 
     struct Config {
-        std::string firmwarePath;                     // the Hydrasynth Desktop .dat firmware pack
+        std::filesystem::path firmwarePath;           // the Hydrasynth Desktop .dat firmware pack
         std::vector<Machine::Config::FlashBlock> flash;  // e.g. from a saved state
         std::map<std::pair<int, int>, std::int16_t> systemSettings;
         int dspThreads = 4;
@@ -37,6 +40,12 @@ public:
         // Play a quiet note (MIDI channel 1) while booting, before the output
         // goes live, to warm up the JIT (see advanceBoot()).
         bool warmUp = true;
+        // Restore a saved sound once the instrument runs: select this patch
+        // (bank * 128 + slot; -1 for none) and then, if `restoreBody` (the 2786-byte
+        // current patch as saved, see readCurrentPatch()) is not empty, load it as
+        // the current sound so that unsaved edits come back too.
+        int restorePatch = -1;
+        std::vector<std::uint8_t> restoreBody;
     };
 
     enum class State { Stopped, Booting, Running, Failed };
@@ -115,6 +124,24 @@ public:
     // MIDI from other threads than the audio thread (the editor), delivered
     // between run chunks.
     void queueMidi(std::vector<std::uint8_t> bytes);
+    // The current patch's 2786-byte body (the instrument's edit buffer, with
+    // unsaved edits) as of the last capture (every 100 ms of emulated time).
+    // False while none is loaded.
+    static constexpr std::size_t kPatchBodyBytes = 2786;
+    bool readCurrentPatch(std::vector<std::uint8_t>& out) const;
+    // Controller changes the instrument sent on its MIDI output because of the panel
+    // (needs the Param TX system setting on CC), as (controller, value) in order.
+    // Bursts of many controllers, which the firmware sends when it loads a patch, and
+    // the time of a restore or upload are left out. Does not block (nothing returned
+    // if the emulator thread is busy with the queue); `out` is replaced.
+    void takeControllerOut(std::vector<std::pair<std::uint8_t, std::uint8_t>>& out);
+    std::uint64_t controllersOut() const { return controllersOut_.load(std::memory_order_relaxed); }
+    // True once a restore requested in Config has ended (or none was requested).
+    bool restoreFinished() const;
+    // How many bytes of the current patch differ from its stored slot (-1: none loaded).
+    int editedBytes() const { return editedBytes_.load(std::memory_order_relaxed); }
+    // How the restore went (empty if none was requested), for the status line.
+    std::string restoreStatus() const;
 
     // Diagnostic (tools): the machine itself, read racily while the thread runs.
     Machine* machine() { return machine_.get(); }
@@ -137,6 +164,10 @@ private:
     void advanceBoot();
     void capturePanel();
     void capturePatches();
+    void stepRestore();
+    void stepMidiOut();
+    void parseMidiOut(std::uint8_t byte);
+    void startEditUpload(bool save);
 
     std::unique_ptr<FirmwarePack> firmware_;
     std::unique_ptr<Machine> machine_;
@@ -185,11 +216,39 @@ private:
     std::uint64_t patchesGeneration_ = 0, nextPatchesTick_ = 0;
     std::mutex controlMidiMutex_;
     std::vector<std::uint8_t> controlMidi_;
+    std::atomic<int> editedBytes_{-1};
+
+    // The instrument's MIDI output (UART0): controller changes, held back for 120 ms so
+    // that a patch-load burst can be recognized and dropped.
+    struct ControllerOut {
+        std::uint64_t tick;
+        std::uint8_t cc, value;
+    };
+    std::mutex midiOutMutex_;
+    std::vector<ControllerOut> midiOutRaw_;
+    std::vector<std::pair<std::uint8_t, std::uint8_t>> midiOutReady_;
+    std::uint64_t midiOutDumpUntil_ = 0;
+    std::uint8_t midiOutStatus_ = 0, midiOutData_[2] = {0, 0};
+    int midiOutCount_ = 0;
+    bool midiOutSysex_ = false;
+    std::atomic<std::uint64_t> controllersOut_{0};  // changes of a controller's value
+    std::array<int, 128> midiOutLast_{};
+    mutable std::mutex currentMutex_;
+    std::vector<std::uint8_t> currentBody_;
+
+    // Restoring a saved sound (Config::restorePatch), stepped by the emulator thread.
+    enum class RestorePhase { None, Select, Selecting, Uploading, Settling, Done };
+    std::atomic<RestorePhase> restorePhase_{RestorePhase::None};
+    int restoreTarget_ = -1, restoreAttempts_ = 0, restoreEditAttempts_ = 0;
+    bool restoreSaving_ = false;
+    std::vector<std::uint8_t> restoreBody_;
+    std::uint64_t restoreDeadline_ = 0, restoreSelectedAt_ = 0;  // CPU ticks
+    std::string restoreStatus_;  // under statusMutex_
 
     // Diagnostic (HYDRA_OLED_TRACE): per run chunk, whether the main display
     // was written, run-length encoded (count > 0 active chunks, < 0 idle).
     bool oledTrace_ = false;
-    bool settleDsp_ = false;
+    bool settleDsp_ = true;
     bool bootTrace_ = false;  // HYDRA_BOOT_TRACE
     bool panelTalking_ = false;  // the panel's start screen has ended
     std::array<bool, 256> seenFrameTypes_{};  // HYDRA_DSP_SETTLE: wait for the DSP side at every run chunk (experiment)

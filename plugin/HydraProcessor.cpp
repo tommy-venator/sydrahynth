@@ -10,16 +10,26 @@ constexpr int kStateVersion = 1;
 
 juce::PropertiesFile::Options settingsOptions() {
     juce::PropertiesFile::Options options;
-    options.applicationName = "sydrahynth";
+#if JUCE_WINDOWS
+    // JUCE's standalone wrapper already owns Sydrahynth/Sydrahynth.settings.
+    // Windows paths ignore case, so reserve distinct processor filenames too.
+    options.applicationName = juce::JUCEApplicationBase::isStandaloneApp() ? "sydrahynth-standalone" : "sydrahynth-vst3";
+    options.folderName = "sydrahynth";
+#else
+    options.applicationName = juce::JUCEApplicationBase::isStandaloneApp() ? "sydrahynth-standalone" : "sydrahynth";
     options.folderName = ".config/sydrahynth";  // on Linux relative to the home directory
+#endif
     options.filenameSuffix = "settings";
     options.osxLibrarySubFolder = "Application Support";
     return options;
 }
 
-// System settings for a fresh instrument: program change reception on, so the
-// host's program changes select patches.
-std::map<std::pair<int, int>, std::int16_t> initialSystemSettings() { return {{{5, 7}, 1}}; }
+// System settings the plugin wants: parameter reception (Param RX, 5.1) set to CC (menu
+// order Off, NRPN, CC), so that the host parameters, which are the instrument's MIDI CCs,
+// reach the sound, parameter transmission (Param TX, 5.0) set to CC, so that panel
+// moves come back to move the host parameters, and program change reception on, so the
+// host's program changes select patches. Only settings the user has not set are changed in a restored instrument.
+std::map<std::pair<int, int>, std::int16_t> initialSystemSettings() { return {{{5, 0}, 2}, {{5, 1}, 2}, {{5, 7}, 1}}; }
 }  // namespace
 
 HydraProcessor::HydraProcessor()
@@ -37,9 +47,17 @@ HydraProcessor::HydraProcessor()
                                                 juce::NormalisableRange<float>(-24.0f, 24.0f, 0.1f), 0.0f,
                                                 juce::AudioParameterFloatAttributes().withLabel("dB"));
     addParameter(outputGain_);
+    ccIndex_.fill(-1);
+    for (std::size_t i = 0; i < ccmap::kEntries.size(); ++i) {
+        ccIndex_[ccmap::kEntries[i].cc & 127] = static_cast<std::int8_t>(i);
+        ccIncoming_[i] = -1;
+    }
+    controllerScratch_.reserve(256);
+    startTimerHz(60);
 }
 
 HydraProcessor::~HydraProcessor() {
+    stopTimer();
     const std::lock_guard life(lifeMutex_);
     std::unique_ptr<hydra::Emulator> emulator;
     {
@@ -57,10 +75,15 @@ juce::File HydraProcessor::firmwareFile() const {
     const juce::String stored = self.settings_.getUserSettings()->getValue("firmware");
     if (stored.isNotEmpty())
         return juce::File(stored);
-    if (const char* fromEnvironment = std::getenv("HYDRA_FIRMWARE"))
-        return juce::File(juce::String(fromEnvironment));
+    const auto fromEnvironment = juce::SystemStats::getEnvironmentVariable("HYDRA_FIRMWARE", {});
+    if (fromEnvironment.isNotEmpty())
+        return juce::File(fromEnvironment);
     const juce::File folder =
+#if JUCE_WINDOWS
+        juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("sydrahynth/Firmware");
+#else
         juce::File::getSpecialLocation(juce::File::userHomeDirectory).getChildFile(".local/share/sydrahynth");
+#endif
     const auto found = folder.findChildFiles(juce::File::findFiles, false, "*.dat");
     return found.isEmpty() ? juce::File() : found.getFirst();
 }
@@ -70,18 +93,35 @@ void HydraProcessor::setFirmwareFile(const juce::File& file) {
     settings_.getUserSettings()->setValue("firmware", file.getFullPathName());
     settings_.saveIfNeeded();
     std::vector<hydra::Machine::Config::FlashBlock> flash;
-    if (emulator_ && emulator_->state() == hydra::Emulator::State::Running)
+    if (emulator_ && emulator_->state() == hydra::Emulator::State::Running) {
         flash = emulator_->captureFlash();
+        captureCurrentSound();  // the new instrument starts on the sound in use now
+    }
     restartEmulator(flash.empty() ? pendingFlash_ : std::move(flash));
+}
+
+void HydraProcessor::captureCurrentSound() {
+    pendingPatch_ = -1;
+    pendingEdit_.clear();
+    if (!emulator_ || !emulator_->restoreFinished())
+        return;
+    hydra::Emulator::Patches patches;
+    std::uint64_t generation = 0;
+    if (emulator_->readPatches(patches, generation) && patches.current >= 0) {
+        pendingPatch_ = patches.current;
+        emulator_->readCurrentPatch(pendingEdit_);
+    }
 }
 
 void HydraProcessor::restartEmulator(std::vector<hydra::Machine::Config::FlashBlock> flash) {
     const std::lock_guard life(lifeMutex_);
     pendingFlash_ = flash;
     hydra::Emulator::Config config;
-    config.firmwarePath = firmwareFile().getFullPathName().toStdString();
+    config.firmwarePath = std::filesystem::u8path(firmwareFile().getFullPathName().toStdString());
     config.flash = std::move(flash);
     config.systemSettings = initialSystemSettings();
+    config.restorePatch = pendingPatch_;
+    config.restoreBody = pendingEdit_;
     config.targetFill = targetFill();
     auto next = std::make_unique<hydra::Emulator>();
     next->start(config);  // without a firmware file it fails, with a status saying so
@@ -158,8 +198,29 @@ void HydraProcessor::applyLatency() {
 }
 
 void HydraProcessor::parameterValueChanged(int index, float) {
-    if (!restoringState_ && index >= 0 && static_cast<std::size_t>(index) < ccDirty_.size())
-        ccDirty_[static_cast<std::size_t>(index)] = true;
+    if (!restoringState_ && index >= 0 && static_cast<std::size_t>(index) < ccDirty_.size()) {
+        if (index != applyingIndex_.load())  // not the instrument's own change coming back
+            ccDirty_[static_cast<std::size_t>(index)] = true;
+        ccTouched_[static_cast<std::size_t>(index)] = true;
+    }
+}
+
+void HydraProcessor::timerCallback() {
+    const juce::uint32 now = juce::Time::getMillisecondCounter();
+    for (std::size_t i = 0; i < ccParameters_.size(); ++i) {
+        juce::AudioParameterInt& parameter = *ccParameters_[i];
+        if (const int value = ccIncoming_[i].exchange(-1); value >= 0 && value != parameter.get()) {
+            if (gestureEnd_[i] == 0)  // a knob turn is one gesture, so that a host can record it
+                parameter.beginChangeGesture();
+            gestureEnd_[i] = now + 250;
+            applyingIndex_ = static_cast<int>(i);
+            parameter.setValueNotifyingHost(parameter.convertTo0to1(static_cast<float>(value)));
+            applyingIndex_ = -1;
+        } else if (gestureEnd_[i] != 0 && static_cast<std::int32_t>(now - gestureEnd_[i]) >= 0) {
+            gestureEnd_[i] = 0;
+            parameter.endChangeGesture();
+        }
+    }
 }
 
 void HydraProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi) {
@@ -174,11 +235,23 @@ void HydraProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBu
         const juce::MidiMessage message = metadata.getMessage();
         emulator.sendMidi(message.getRawData(), static_cast<std::size_t>(message.getRawDataSize()));
     }
-    for (std::size_t i = 0; i < ccParameters_.size(); ++i)
-        if (ccDirty_[i].exchange(false)) {
-            const std::uint8_t cc[3] = {0xB0, ccmap::kEntries[i].cc, static_cast<std::uint8_t>(ccParameters_[i]->get())};
-            emulator.sendMidi(cc, 3);
-        }
+    // Parameter changes wait until the instrument runs and its sound is restored
+    // (a restored project's parameters go out after its patch has been selected).
+    // A few per block, so that a restored project's many parameters do not arrive at once.
+    if (emulator.state() == hydra::Emulator::State::Running && emulator.restoreFinished())
+        for (std::size_t i = 0, budget = 8; i < ccParameters_.size() && budget > 0; ++i)
+            if (ccDirty_[i].exchange(false)) {
+                --budget;
+                ++ccSent_;
+                const std::uint8_t cc[3] = {0xB0, ccmap::kEntries[i].cc, static_cast<std::uint8_t>(ccParameters_[i]->get())};
+                emulator.sendMidi(cc, 3);
+            }
+
+    // The panel's controller changes go to the parameters (see timerCallback).
+    emulator.takeControllerOut(controllerScratch_);
+    for (const auto& [cc, value] : controllerScratch_)
+        if (const int index = ccIndex_[cc & 127]; index >= 0)
+            ccIncoming_[static_cast<std::size_t>(index)] = value;
 
     pullAudio(buffer, emulator);
     buffer.applyGain(juce::Decibels::decibelsToGain(outputGain_->get()));
@@ -211,11 +284,40 @@ void HydraProcessor::pullAudio(juce::AudioBuffer<float>& buffer, hydra::Emulator
 void HydraProcessor::getStateInformation(juce::MemoryBlock& destData) {
     juce::ValueTree state("Sydrahynth");
     state.setProperty("version", kStateVersion, nullptr);
-    for (std::size_t i = 0; i < ccParameters_.size(); ++i)
+    juce::StringArray touched;
+    for (std::size_t i = 0; i < ccParameters_.size(); ++i) {
         state.setProperty("cc" + juce::String(ccmap::kEntries[i].cc), ccParameters_[i]->get(), nullptr);
+        if (ccTouched_[i])
+            touched.add(juce::String(ccmap::kEntries[i].cc));
+    }
+    state.setProperty("ccSet", touched.joinIntoString(","), nullptr);
     state.setProperty("outputGainDb", outputGain_->get(), nullptr);
 
     const std::lock_guard life(lifeMutex_);
+    // The sound in use (selected patch and its unsaved edits), so the host restores it.
+    {
+        int patch = -1;
+        std::vector<std::uint8_t> edit;
+        const bool live = emulator_ && emulator_->state() == hydra::Emulator::State::Running;
+        if (live && emulator_->restoreFinished()) {
+            pendingPatch_ = -1;
+            pendingEdit_.clear();
+            hydra::Emulator::Patches patches;
+            std::uint64_t generation = 0;
+            if (emulator_->readPatches(patches, generation) && patches.current >= 0) {
+                patch = patches.current;
+                lastPatch_ = patch;
+                emulator_->readCurrentPatch(edit);
+            }
+        } else if (pendingPatch_ >= 0) {  // not restored yet: still what the project asked for
+            patch = pendingPatch_;
+            edit = pendingEdit_;
+        } else if (!live) {
+            patch = lastPatch_;
+        }
+        if (patch >= 0)
+            state.setProperty("patch", patch, nullptr);
+    }
     std::vector<hydra::Machine::Config::FlashBlock> flash;
     if (emulator_ && emulator_->state() == hydra::Emulator::State::Running)
         flash = emulator_->captureFlash();
@@ -254,6 +356,15 @@ void HydraProcessor::setStateInformation(const void* data, int sizeInBytes) {
     if (const juce::var gain = state.getProperty("outputGainDb"); !gain.isVoid())
         *outputGain_ = static_cast<float>(gain);
     restoringState_ = false;
+    // The parameters the user had changed go to the instrument once its sound is restored.
+    const juce::StringArray touched = juce::StringArray::fromTokens(state.getProperty("ccSet").toString(), ",", "");
+    ccLoaded_ = touched.size();
+    ccSent_ = 0;
+    for (std::size_t i = 0; i < ccParameters_.size(); ++i) {
+        const bool wasTouched = touched.contains(juce::String(ccmap::kEntries[i].cc));
+        ccTouched_[i] = wasTouched;
+        ccDirty_[i] = wasTouched;
+    }
 
     std::vector<hydra::Machine::Config::FlashBlock> flash;
     for (const auto& child : state) {
@@ -272,6 +383,14 @@ void HydraProcessor::setStateInformation(const void* data, int sizeInBytes) {
         flash.push_back(std::move(block));
     }
     const std::lock_guard life(lifeMutex_);
+    pendingPatch_ = -1;
+    pendingEdit_.clear();
+    if (const juce::var patch = state.getProperty("patch"); !patch.isVoid()) {
+        const int index = static_cast<int>(patch);
+        if (index >= 0 && index < hydra::Emulator::Patches::kBanks * hydra::Emulator::Patches::kSlots) {
+            lastPatch_ = pendingPatch_ = index;
+        }
+    }
     if (started_)
         restartEmulator(std::move(flash));
     else
@@ -287,7 +406,10 @@ juce::String HydraProcessor::statusText() const {
         const auto [done, total] = emulator.uploadProgress();
         return "loading patches: " + juce::String(static_cast<int>(done)) + " of " + juce::String(static_cast<int>(total));
     }
-    return juce::String(emulator.status()) + " | latency " +
+    const std::string restore = emulator.restoreStatus();
+    return juce::String(emulator.status()) + (restore.empty() ? "" : " | " + restore) +
+           (" | panel CC " + std::to_string(emulator.controllersOut()) + " | CC saved " +
+            std::to_string(ccLoaded_.load()) + " sent " + std::to_string(ccSent_.load())) + " | latency " +
            juce::String(1000.0 * static_cast<double>(emulator.targetFill()) / hydra::Emulator::kSampleRate, 1) +
            " ms | underruns " + juce::String(static_cast<juce::int64>(emulator.underruns()));
 }

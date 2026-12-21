@@ -1,0 +1,61 @@
+name: Build Windows VST3
+
+# Cross-builds the Windows x64 VST3 and standalone on Linux with LLVM-MinGW,
+# following README.md ("Windows x64 build and installation").
+# Run it from the Actions tab (Run workflow), or push to master, perf/win64-test3 or UI_revamp.
+on:
+  workflow_dispatch:
+  push:
+    branches: [master, perf/win64-test3, UI_revamp]
+
+env:
+  LLVM_MINGW_TAG: "20261006"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake python3 git pkg-config \
+            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxext-dev \
+            libfreetype-dev libfontconfig1-dev libasound2-dev libgl-dev
+
+      - name: Get LLVM-MinGW (UCRT, x86_64)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$LLVM_MINGW_TAG" -R mstorsjo/llvm-mingw \
+            -p '*-ucrt-ubuntu-*-x86_64.tar.xz' -D "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/llvm-mingw"
+          tar -xf "$RUNNER_TEMP"/llvm-mingw-*.tar.xz -C "$RUNNER_TEMP/llvm-mingw" --strip-components=1
+          echo "LLVM_MINGW_ROOT=$RUNNER_TEMP/llvm-mingw" >> "$GITHUB_ENV"
+
+      - name: Fetch dependencies
+        run: python3 scripts/fetch-deps.py
+
+      - name: Configure
+        run: |
+          cmake -S . -B build/win64 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/llvm-mingw.cmake \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DDYNARMIC_USE_PRECOMPILED_HEADERS=OFF
+
+      - name: Build
+        run: cmake --build build/win64 --parallel 4 --target Sydrahynth_VST3 Sydrahynth_Standalone
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: Sydrahynth-win64-${{ github.sha }}
+          path: |
+            build/win64/Sydrahynth_artefacts/Release/VST3/Sydrahynth.vst3
+            build/win64/Sydrahynth_artefacts/Release/Standalone/Sydrahynth.exe
+          if-no-files-found: error

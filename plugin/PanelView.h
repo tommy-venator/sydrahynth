@@ -67,6 +67,9 @@ private:
     bool shiftLatched_ = false, shiftForGesture_ = false;
     bool shiftKeyHeld_ = false;  // the computer's Shift key, held while the mouse is over the panel
     void followShiftKey();
+    // The analog knobs follow the controllers the project, the host or automation set.
+    void followControllers();
+    std::array<int, hydra::FrontPanel::kKnobs> syncedCc_{-1, -1, -1};
     std::array<float, hydra::FrontPanel::kKnobs> knobValues_{0.5f, 0.5f, 0.5f};  // cutoff, resonance, drive/morph
     std::array<int, hydra::FrontPanel::kArpSwitches> arpPositions_{};
 };

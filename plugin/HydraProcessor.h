@@ -16,7 +16,9 @@
 // CCs (sent when the host or the editor changes them), and the 44.1 kHz output
 // is resampled to the host rate. The plugin state holds the parameters and the
 // instrument's flash (settings, banks); the firmware file is a global setting.
-class HydraProcessor : public juce::AudioProcessor, private juce::AudioProcessorParameter::Listener {
+class HydraProcessor : public juce::AudioProcessor,
+                       private juce::AudioProcessorParameter::Listener,
+                       private juce::Timer {
 public:
     HydraProcessor();
     ~HydraProcessor() override;
@@ -68,14 +70,24 @@ public:
     void selectPatch(int bank, int slot);
     // The emulated front panel (no-ops while no emulator runs).
     void panelInput(const hydra::Emulator::PanelInput& input);
+    // The value (0..127) of the parameter for controller `cc` once the user, the host or the
+    // instrument's panel has set it, else -1 (what the panel's knobs should show).
+    int controllerValue(int cc) const {
+        const int index = ccIndex_[static_cast<std::size_t>(cc) & 127];
+        return index >= 0 && ccTouched_[static_cast<std::size_t>(index)] ? ccParameters_[static_cast<std::size_t>(index)]->get() : -1;
+    }
     bool readPanel(hydra::FrontPanel::Lights& out, std::uint64_t& generation) const;
 
 private:
     void parameterValueChanged(int index, float newValue) override;
     void parameterGestureChanged(int, bool) override {}
+    // Moves the host parameters along with the instrument's panel (message thread).
+    void timerCallback() override;
 
     // Starts (or restarts) the emulator with the current firmware and `flash`.
     void restartEmulator(std::vector<hydra::Machine::Config::FlashBlock> flash);
+    // Remembers the running instrument's sound for the next restartEmulator (under lifeMutex_).
+    void captureCurrentSound();
     void pullAudio(juce::AudioBuffer<float>& buffer, hydra::Emulator& emulator);
     // Emulator frames to keep buffered: the chosen latency, but at least a host
     // block plus some margin.
@@ -86,8 +98,26 @@ private:
 
     std::array<juce::AudioParameterInt*, ccmap::kEntries.size()> ccParameters_{};
     std::array<std::atomic<bool>, ccmap::kEntries.size()> ccDirty_{};
+    // Parameters changed by the user or the host (not just defaults): saved with the
+    // project and sent again after the sound is restored.
+    std::array<std::atomic<bool>, ccmap::kEntries.size()> ccTouched_{};
+    // Controller changes from the instrument's panel: the latest value per parameter
+    // (-1 none), handed from the audio thread to the timer.
+    std::array<std::atomic<int>, ccmap::kEntries.size()> ccIncoming_{};
+    std::array<std::int8_t, 128> ccIndex_{};
+    std::array<juce::uint32, ccmap::kEntries.size()> gestureEnd_{};  // message thread; 0: no gesture
+    std::atomic<int> applyingIndex_{-1};
+    std::atomic<int> ccLoaded_{0}, ccSent_{0};  // for the status line
+    std::vector<std::pair<std::uint8_t, std::uint8_t>> controllerScratch_;
     juce::AudioParameterFloat* outputGain_ = nullptr;
     std::atomic<bool> restoringState_{false};
+    // The sound of a restored state (patch = bank * 128 + slot, -1 for none, and the
+    // saved current patch with its unsaved edits), which the emulator restores once it
+    // runs. Kept until it has, so that saving the project meanwhile does not lose it.
+    // Under lifeMutex_.
+    int pendingPatch_ = -1;
+    std::vector<std::uint8_t> pendingEdit_;
+    int lastPatch_ = -1;
 
     // The audio thread only try-locks emulatorLock_, which is held just for swapping
     // the emulator. Other threads (restart, state, status) serialise on lifeMutex_,

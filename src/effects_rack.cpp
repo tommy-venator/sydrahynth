@@ -2,7 +2,7 @@
 
 #include <chrono>
 
-#if defined(__x86_64__) || defined(__i386__)
+#if (defined(__x86_64__) || defined(_M_X64)) || defined(__i386__)
 #include <immintrin.h>
 #endif
 
@@ -14,7 +14,7 @@ template <typename Done>
 void waitUntil(Done done) {
     for (int spins = 0; !done(); ++spins) {
         if (spins < 4096) {
-#if defined(__x86_64__) || defined(__i386__)
+#if (defined(__x86_64__) || defined(_M_X64)) || defined(__i386__)
             _mm_pause();
 #endif
         } else {
@@ -160,8 +160,8 @@ void EffectsRack::workerLoop() {
                 return pushed_.load(std::memory_order_acquire) != next || quit_.load(std::memory_order_relaxed) ||
                        flushRequested_.load(std::memory_order_acquire);
             };
-            for (int spins = 0; spins < 1024 && !ready(); ++spins) {
-#if defined(__x86_64__) || defined(__i386__)
+            for (int spins = 0; spins < 1024 && !hostIdle_.load(std::memory_order_relaxed) && !ready(); ++spins) {
+#if (defined(__x86_64__) || defined(_M_X64)) || defined(__i386__)
                 _mm_pause();
 #endif
             }

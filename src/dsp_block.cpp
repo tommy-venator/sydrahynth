@@ -1,16 +1,18 @@
 #include "dsp_block.h"
 
 #include <chrono>
+#include <cstdlib>
 
 #include <algorithm>
 
-#if defined(__x86_64__) || defined(__i386__)
+#if (defined(__x86_64__) || defined(_M_X64)) || defined(__i386__)
 #include <immintrin.h>
 #endif
 
 namespace hydra {
 
 DspBlock::DspBlock() : shared_(dsp::DspCore::kSharedWords), spareMailboxes_(0x300), ports_(kPortWords) {
+    diagnostics = std::getenv("HYDRA_DSP_DIAGNOSTICS") != nullptr;
     for (int i = 0; i < kCores; ++i) {
         Core& c = cores_[i];
         c.dsp = std::make_unique<dsp::DspCore>(
@@ -26,7 +28,7 @@ template <typename Done>
 void waitUntil(Done done) {
     for (int spins = 0; !done(); ++spins) {
         if (spins < 4096) {
-#if defined(__x86_64__) || defined(__i386__)
+#if (defined(__x86_64__) || defined(_M_X64)) || defined(__i386__)
             _mm_pause();
 #endif
         } else {
@@ -43,8 +45,9 @@ void DspBlock::setThreads(int threads) {
     stopWorkers();
     threads_ = threads;
     quit_ = false;
+    const auto seen = generation_.load(std::memory_order_relaxed);
     for (int t = 1; t < threads_; ++t)
-        workers_.emplace_back([this, t] { workerLoop(t); });
+        workers_.emplace_back([this, t, seen] { workerLoop(t, seen); });
 }
 
 void DspBlock::stopWorkers() {
@@ -65,13 +68,12 @@ std::uint64_t DspBlock::runCores(int thread) {
     return executed;
 }
 
-void DspBlock::workerLoop(int thread) {
-    std::uint64_t seen = generation_.load(std::memory_order_acquire);
+void DspBlock::workerLoop(int thread, std::uint64_t seen) {
     for (;;) {
         // Spin while samples come quickly; sleep when the DSP side pauses.
         for (int spins = 0; generation_.load(std::memory_order_acquire) == seen; ++spins) {
-            if (spins < 8192) {
-#if defined(__x86_64__) || defined(__i386__)
+            if (spins < 8192 && !hostIdle_.load(std::memory_order_relaxed)) {
+#if (defined(__x86_64__) || defined(_M_X64)) || defined(__i386__)
                 _mm_pause();
 #endif
             } else {
@@ -114,6 +116,7 @@ void DspBlock::write(std::uint32_t offset, std::uint32_t value, int) {
         *w = value;
     if (offset < 0x20000)
         cores_[offset >> 14].dsp->invalidate(offset >> 2);
+    if (!diagnostics) return;
     ++cpuWrites_[offset & ~0xFFu];
     if (offset >= 0x7FC00 && offset < 0x80000 && (offset & 0x7F) == 0 && value != 0 && value != 0x55AA)
         ++commands_[{static_cast<int>((~offset >> 7) & 0x1F), value}];

@@ -1,4 +1,5 @@
 #include "emulator.h"
+#include <string_view>
 
 #include <algorithm>
 #include <chrono>
@@ -72,7 +73,12 @@ void Emulator::start(const Config& config) {
     panelCaptureHz_ = panelCaptureHz();
     oledTrace_ = std::getenv("HYDRA_OLED_TRACE") != nullptr;
     bootTrace_ = std::getenv("HYDRA_BOOT_TRACE") != nullptr;
-    settleDsp_ = std::getenv("HYDRA_DSP_SETTLE") != nullptr;
+    // Bound CPU/DSP skew to the existing 1 ms run chunk. Without the barrier,
+    // a fast CPU can queue DSP time far ahead and firmware MIDI/voice setup
+    // becomes dependent on host thread scheduling. Both still run in parallel
+    // inside the chunk; this adds no audio buffering.
+    const char* settle = std::getenv("HYDRA_DSP_SETTLE");
+    settleDsp_ = !settle || std::string_view(settle) != "0";
     stop();
     setTargetFill(config.targetFill);
     audioWritten_ = audioRead_ = 0;
@@ -88,6 +94,18 @@ void Emulator::start(const Config& config) {
         machine_->dspBlock().setThreads(config.dspThreads);
         machine_->profile().enabled = config.profile;
         machine_->onAudio = [this](std::int32_t left, std::int32_t right) { pushAudio(left, right); };
+        {
+            const std::lock_guard lock(midiOutMutex_);
+            midiOutRaw_.clear();
+            midiOutReady_.clear();
+            midiOutDumpUntil_ = 0;
+            midiOutStatus_ = 0;
+            midiOutCount_ = 0;
+            midiOutSysex_ = false;
+        }
+        controllersOut_ = 0;
+        midiOutLast_.fill(-1);
+        machine_->uart(0).monitor = [this](std::uint8_t byte) { parseMidiOut(byte); };
     } catch (const std::exception& e) {
         machine_.reset();
         firmware_.reset();
@@ -104,6 +122,11 @@ void Emulator::start(const Config& config) {
     }
     quit_ = false;
     warmUpEnabled_ = config.warmUp;
+    restoreTarget_ = config.restorePatch >= 0 && config.restorePatch < Patches::kBanks * Patches::kSlots ? config.restorePatch : -1;
+    restoreBody_ = config.restoreBody.size() == kPatchBytes ? config.restoreBody : std::vector<std::uint8_t>{};
+    restoreAttempts_ = restoreEditAttempts_ = 0;
+    restoreSaving_ = false;
+    restorePhase_ = restoreTarget_ >= 0 ? RestorePhase::Select : RestorePhase::None;
     warmUp_ = WarmUp::Waiting;
     state_ = State::Booting;
     traceBoot("machine built", 0);
@@ -285,6 +308,172 @@ bool Emulator::readPatches(Patches& out, std::uint64_t& generation) const {
     return true;
 }
 
+// Called by the CPU thread for every byte the firmware sends on its MIDI output.
+void Emulator::parseMidiOut(std::uint8_t byte) {
+    const std::lock_guard lock(midiOutMutex_);
+    if (byte >= 0xF8)  // real-time
+        return;
+    if (byte & 0x80) {
+        midiOutSysex_ = byte == 0xF0;
+        midiOutStatus_ = (byte >= 0xF0) ? 0 : byte;
+        midiOutCount_ = 0;
+        return;
+    }
+    if (midiOutSysex_ || (midiOutStatus_ & 0xF0) != 0xB0)
+        return;
+    midiOutData_[midiOutCount_++] = byte;
+    if (midiOutCount_ == 2) {
+        midiOutCount_ = 0;
+        if (midiOutRaw_.size() < 4096)
+            midiOutRaw_.push_back({machine_->cpu().ticksExecuted(), midiOutData_[0], midiOutData_[1]});
+    }
+}
+
+void Emulator::stepMidiOut() {
+    const std::uint64_t now = machine_->cpu().ticksExecuted();
+    const std::uint64_t holdBack = Machine::kCpuHz * 12 / 100;
+    const bool quiet = restoreFinished() && !uploading_.load(std::memory_order_relaxed);
+    const std::lock_guard lock(midiOutMutex_);
+    if (midiOutRaw_.empty())
+        return;
+    // Many different controllers within 100 ms is a patch load, not a hand on a knob.
+    std::bitset<128> seen;
+    for (const auto& e : midiOutRaw_)
+        if (e.tick + Machine::kCpuHz / 10 >= now)
+            seen.set(e.cc & 127);
+    if (seen.count() >= 8) {
+        midiOutDumpUntil_ = now + Machine::kCpuHz / 2;
+        midiOutRaw_.clear();
+        return;
+    }
+    std::size_t kept = 0;
+    for (const auto& e : midiOutRaw_) {
+        if (e.tick + holdBack > now) {
+            midiOutRaw_[kept++] = e;
+        } else if (quiet && e.tick >= midiOutDumpUntil_ && midiOutReady_.size() < 1024) {
+            midiOutReady_.emplace_back(e.cc, e.value);
+            if (midiOutLast_[e.cc & 127] != e.value) {
+                midiOutLast_[e.cc & 127] = e.value;
+                controllersOut_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+    midiOutRaw_.resize(kept);
+}
+
+void Emulator::takeControllerOut(std::vector<std::pair<std::uint8_t, std::uint8_t>>& out) {
+    out.clear();
+    std::unique_lock lock(midiOutMutex_, std::try_to_lock);
+    if (lock.owns_lock())
+        out.swap(midiOutReady_);
+}
+
+bool Emulator::readCurrentPatch(std::vector<std::uint8_t>& out) const {
+    const std::lock_guard lock(currentMutex_);
+    if (currentBody_.empty())
+        return false;
+    out = currentBody_;
+    return true;
+}
+
+bool Emulator::restoreFinished() const {
+    const RestorePhase phase = restorePhase_.load(std::memory_order_acquire);
+    return phase == RestorePhase::None || phase == RestorePhase::Done;
+}
+
+std::string Emulator::restoreStatus() const {
+    const std::lock_guard lock(statusMutex_);
+    return restoreStatus_;
+}
+
+void Emulator::startEditUpload(bool save) {
+    auto messages = sysex::patchUpload(restoreBody_, restoreTarget_ / Patches::kSlots, restoreTarget_ % Patches::kSlots, save);
+    const std::lock_guard lock(uploadMutex_);
+    uploadPatches_ = uploadPatchCount_ = 1;
+    uploadTotal_ = messages.size();
+    uploadDone_ = 0;
+    uploadMessages_ = std::move(messages);
+    uploadNext_ = 0;
+    uploadNextAt_ = 0;
+    uploading_.store(true, std::memory_order_release);
+}
+
+// Restores the saved sound: select the patch, wait until it is the current one, then
+// (if the project had edits) load the saved edit buffer as the current sound with a
+// SysEx upload that is not saved to the slot, and check the result. If the firmware
+// does not take an unsaved upload, the upload is repeated once with the save step, which
+// stores the edited sound in the slot of this instrument's own flash.
+void Emulator::stepRestore() {
+    const RestorePhase phase = restorePhase_.load(std::memory_order_relaxed);
+    if (phase == RestorePhase::None || phase == RestorePhase::Done)
+        return;
+    if (state_.load(std::memory_order_relaxed) != State::Running || uploading_.load(std::memory_order_relaxed))
+        return;
+    const std::uint8_t* current = machine_->memory().hostPtr(kCurrentPatch, kPatchBytes);
+    if (!current)
+        return;
+    const std::uint64_t now = machine_->cpu().ticksExecuted();
+    const auto finish = [this](const char* text) {
+        {
+            const std::lock_guard lock(statusMutex_);
+            restoreStatus_ = text;
+        }
+        restorePhase_.store(RestorePhase::Done, std::memory_order_release);
+    };
+    const bool loaded = !patchName(current).empty();
+    const int index = loaded ? current[2] | current[3] << 8 : -1;
+    const auto sameBody = [&] {  // the slot field (bytes 2-3) is rewritten by the firmware
+        return loaded && std::memcmp(current, restoreBody_.data(), 2) == 0 &&
+               std::memcmp(current + 4, restoreBody_.data() + 4, kPatchBytes - 4) == 0;
+    };
+    switch (phase) {
+    case RestorePhase::Select:
+        selectPatch(restoreTarget_ / Patches::kSlots, restoreTarget_ % Patches::kSlots);
+        restoreDeadline_ = now + Machine::kCpuHz * 2;
+        restoreSelectedAt_ = now;
+        restorePhase_.store(RestorePhase::Selecting, std::memory_order_relaxed);
+        break;
+    case RestorePhase::Selecting:
+        // The patch is loaded and its parameters applied some time after the program
+        // change; what is sent before that (the project's changed parameters) would be lost.
+        if (index == restoreTarget_ && now >= restoreSelectedAt_ + Machine::kCpuHz * 8 / 10) {
+            if (restoreBody_.empty() || sameBody()) {
+                finish(restoreBody_.empty() ? "patch restored" : "patch and edits restored");
+            } else {
+                startEditUpload(false);
+                restorePhase_.store(RestorePhase::Uploading, std::memory_order_relaxed);
+            }
+        } else if (now > restoreDeadline_) {
+            if (++restoreAttempts_ < 5)
+                restorePhase_.store(RestorePhase::Select, std::memory_order_relaxed);
+            else
+                finish("restore failed: patch not selected");
+        }
+        break;
+    case RestorePhase::Uploading:  // the upload has ended; give the firmware a moment
+        restoreDeadline_ = now + Machine::kCpuHz * 3 / 10;
+        restorePhase_.store(RestorePhase::Settling, std::memory_order_relaxed);
+        break;
+    case RestorePhase::Settling:
+        if (now < restoreDeadline_)
+            break;
+        if (sameBody()) {
+            finish(restoreSaving_ ? "patch and edits restored (edits saved into the slot)" : "patch and edits restored");
+        } else if (!restoreSaving_ && ++restoreEditAttempts_ < 2) {
+            startEditUpload(false);
+            restorePhase_.store(RestorePhase::Uploading, std::memory_order_relaxed);
+        } else if (!restoreSaving_) {
+            restoreSaving_ = true;
+            startEditUpload(true);
+            restorePhase_.store(RestorePhase::Uploading, std::memory_order_relaxed);
+        } else {
+            finish("patch restored; edits could not be applied");
+        }
+        break;
+    default: break;
+    }
+}
+
 void Emulator::selectPatch(int bank, int slot) {
     bank = std::clamp(bank, 0, Patches::kBanks - 1);
     slot = std::clamp(slot, 0, Patches::kSlots - 1);
@@ -349,7 +538,23 @@ void Emulator::capturePatches() {
     for (std::size_t i = 0; i < p.names.size(); ++i)
         p.names[i] = patchName(cache + i * kPatchBytes);
     p.currentName = patchName(current);
+    if (!p.currentName.empty()) {
+        const std::lock_guard lock(currentMutex_);
+        currentBody_.assign(current, current + kPatchBytes);
+    } else {
+        const std::lock_guard lock(currentMutex_);
+        currentBody_.clear();
+    }
     const int index = current[2] | current[3] << 8;
+    if (p.currentName.empty() || index >= Patches::kBanks * Patches::kSlots) {
+        editedBytes_.store(-1, std::memory_order_relaxed);
+    } else {
+        const std::uint8_t* slot = cache + static_cast<std::size_t>(index) * kPatchBytes;
+        int diff = 0;
+        for (std::size_t i = 0; i < kPatchBytes; ++i)
+            diff += i != 2 && i != 3 && current[i] != slot[i];
+        editedBytes_.store(diff, std::memory_order_relaxed);
+    }
     p.current = p.currentName.empty() || index >= Patches::kBanks * Patches::kSlots ? -1 : index;
     const std::lock_guard lock(patchesMutex_);
     if (patches_ && patches_->current == p.current && patches_->currentName == p.currentName && patches_->names == p.names)
@@ -441,6 +646,7 @@ void Emulator::threadMain() {
 
         if (state_.load(std::memory_order_relaxed) == State::Running && !uploading_.load(std::memory_order_relaxed) &&
             bufferedFrames() >= targetFill_.load(std::memory_order_relaxed)) {
+            machine_->setHostIdle(true);
             std::this_thread::sleep_for(std::chrono::microseconds(500));
             continue;
         }
@@ -453,8 +659,11 @@ void Emulator::threadMain() {
             if (!control.empty())
                 machine_->sendMidi(control);
         }
+        machine_->setHostIdle(false);
         deliverMidi();
         stepUpload();
+        stepRestore();
+        stepMidiOut();
         applyPanelInput();
         capturePanel();
         capturePatches();

@@ -61,8 +61,9 @@ public:
     std::uint32_t portRead(int, std::uint32_t port) override { return ports_[port % kPortWords]; }
     void portWrite(int core, std::uint32_t port, std::uint32_t value) override {
         ports_[port % kPortWords] = value;
-        ++portWrites_[core][port];
+        if (diagnostics) ++portWrites_[core][port];
     }
+    bool diagnostics = false;  // opt-in counters, not needed for audio
     std::array<std::map<std::uint32_t, std::uint64_t>, 8> portWrites_;  // diagnostic: per core, port -> writes
     std::map<std::pair<int, std::uint32_t>, std::uint64_t> commands_;    // diagnostic: (core, command) from the CPU
     std::map<std::uint32_t, std::uint64_t> cpuWrites_;                   // diagnostic: CPU writes per 256-byte block
@@ -80,6 +81,8 @@ public:
     // concurrently; with more than one thread the order of their accesses to
     // shared RAM within a sample is not fixed.
     void setThreads(int threads);
+    // Only an OS wait hint: queued DSP work is always executed.
+    void setHostIdle(bool idle) { hostIdle_.store(idle, std::memory_order_relaxed); }
     // Diagnostic: wall ns the calling thread spent waiting for the workers (with profileSync).
     bool profileSync = false;
     std::uint64_t syncNs = 0;
@@ -110,7 +113,7 @@ private:
 
     // Runs the cores assigned to `thread` for one sample; returns instructions.
     std::uint64_t runCores(int thread);
-    void workerLoop(int thread);
+    void workerLoop(int thread, std::uint64_t seen);
     void stopWorkers();
 
     std::array<Core, kCores> cores_;
@@ -120,6 +123,7 @@ private:
     std::atomic<int> finished_{0};              // workers done with the current sample
     std::atomic<std::uint64_t> workerExecuted_{0};
     std::atomic<bool> quit_{false};
+    std::atomic<bool> hostIdle_{false};
     std::vector<std::uint32_t> shared_;
     std::vector<std::uint32_t> spareMailboxes_;
     std::vector<std::uint32_t> ports_;
